@@ -1,0 +1,1168 @@
+#coding:utf-8
+# ============================================================
+# QMT 交易适配器模板。由 generate_adapters.py 生成账户专用脚本。
+# 共享内存 cmd 收委托、撤单与查询，rpt 回传交易和账户信息。
+# ============================================================
+# QMT 沙箱中使用内联共享内存协议，后台线程只读取命令。
+import math
+import time
+import queue
+import struct
+import mmap
+import json
+import re
+import base64
+import hashlib
+import threading
+import datetime
+
+# ============================================================
+# 配置
+# ============================================================
+CFG = {
+    # ========================================================
+    # __ACCOUNT_NAME__资金账号由 config_local.py 生成。
+    #__IF_OPT__
+    # 这是 ETF 期权的独立资金账号，不能填普通股票账号。
+    # 留空会退回 QMT 注入的全局 account，双账户场景下极易串号，实盘请显式填写。
+    # ========================================================
+    "profile":          "__PROFILE__",
+    "account":          __ACCOUNT__,
+    # 股票期权在多数 QMT 版本里仍归在 STOCK 类型下。
+    # 若本机券商使用 OPTION / STOCK_OPTION，按实际账号类型修改。
+    "account_type":     __ACCOUNT_TYPE__,
+
+    #__ELSE__
+    # 这是买卖 ETF 的普通证券账户，不是股票期权账户。
+    # 留空会退回 QMT 注入的全局 account，双账户场景下极易串号，实盘请显式填写。
+    # ========================================================
+    "profile":          "__PROFILE__",
+    "account":          __ACCOUNT__,
+    "account_type":     __ACCOUNT_TYPE__,   # ETF 属于普通股票账户
+
+    #__ENDIF__
+
+    # ---- 多实例隔离 ----
+    # 生成时与引擎共用 config_local.py 的 strategy_id 或 IM_STRATEGY_ID。多个策略实例
+    # 共用同一资金账户时，用不同 strategy_id 派生独立的共享内存通道名 + oid 委托
+    # 标签，避免通道冲突与委托归属混淆。由 generate_adapters.py 注入。
+    "strategy_id":      __STRATEGY_ID__,
+
+    # ---- 调优项 ----
+    "account_push_sec": 3.0,             # 账户/持仓推送间隔（秒）
+    "heartbeat_sec":    1.0,
+    "heartbeat_log_sec": 60.0,           # 控制台心跳间隔，0 仅关闭周期提示
+
+    # ---- 下单参数，按本机 QMT 版本核对 ----
+    "pr_type":          11,              # prType=11 使用指定价格
+    "order_type":       1101,            # 单标的单账户按数量下单，ETF 按股、股票期权按张
+
+    # QMT 股票期权操作类型：50 买入开仓，51 卖出平仓（本策略只做买方）。
+    "opt_op": {"open": 50, "close": 51},
+    # 股票（ETF）开平枚举：23=买入 24=卖出，几乎所有版本一致
+    "etf_op": {"buy": 23, "sell": 24},
+
+    "log":              True,
+}
+
+# QMT 用同一个策略名归集报单和实时查询，实例归属仍由完整委托备注核验。
+QMT_STRATEGY_NAME = "IDX_MOM_SHM"
+
+
+# ============================================================
+# 共享内存协议（与 engine 侧 shm_protocol.py 必须逐字节一致）
+# ============================================================
+PROTO_VERSION = __PROTO_VERSION__
+MAGIC = b"QMTSHM02"
+
+# 通道名随机后缀：与引擎侧 shm_protocol.py 的 TAG_SECRET 逐字节一致，
+# 由 generate_adapters.py 注入。留空则退回无后缀（本地联调）。
+TAG_SECRET = "__TAG_SECRET__"
+_TAG_SUFFIX = ("_" + TAG_SECRET) if TAG_SECRET else ""
+
+# magic(8s) version(I) slot(I) cap(I) high_water(I) w(q) r(q) drop(q) hb(q)
+_HDR_FMT = "<8sIIIIQQQQ"
+HDR_SIZE = struct.calcsize(_HDR_FMT)      # 56
+OFF_HIGH = 20
+OFF_W = 24
+OFF_R = 32
+OFF_DROP = 40
+OFF_HB = 48
+
+def _sanitize_strategy(sid):
+    """把 strategy_id 清理成可安全用作命名共享内存 tagname 的片段。"""
+    return "".join(c if c.isalnum() or c in "_-" else "_"
+                   for c in str(sid or ""))
+
+
+def channels(profile="", strategy_id=""):
+    """按账户 + 策略实例派生通道名：不同账户、不同策略实例各占一组，不能重名。"""
+    sid = _sanitize_strategy(strategy_id)
+    suffix = ("_" + sid) if sid else ""
+    tag = ("idxmom_%s_" % profile) if profile else "idxmom_"
+    return {"cmd": (tag + "cmd" + suffix + _TAG_SUFFIX, 1024, 512),
+            "rpt": (tag + "rpt" + suffix + _TAG_SUFFIX, 1024, 2048)}
+
+
+def _strategy_tag(sid):
+    """将策略标识编码为 12 字符的 72 位标签，与引擎逐字节一致。"""
+    raw = hashlib.sha256(("strategy:v2:" + str(sid or "")).encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(raw[:9]).decode("ascii")
+
+
+def _legacy_strategy_tag(sid):
+    """旧格式使用 8 位标签，只能作为待核对订单的预筛条件。"""
+    raw = hashlib.sha1(("strategy:" + str(sid or "")).encode("utf-8")).digest()
+    return base64.urlsafe_b64encode(raw[:1]).decode("ascii").rstrip("=")
+
+
+def _now_ms():
+    return int(time.time() * 1000)
+
+
+class ShmRing(object):
+    """
+    单写单读环形队列，落在 Windows 命名共享内存段上。
+    create=True 时由本端初始化头部。engine 侧是 create=False。
+    """
+
+    def __init__(self, name, slot_size, capacity, create, wait=30.0):
+        self.name = name
+        self.slot_size = slot_size
+        self.capacity = capacity
+        self._size = HDR_SIZE + slot_size * capacity
+        self._mm = None
+        self._bad_slots = 0     # 坏槽计数：载荷长度、JSON 或消息格式非法
+        self._open(create, wait)
+
+    def describe(self):
+        return "shm:%s" % self.name
+
+    def _open(self, create, wait):
+        deadline = time.time() + wait
+        while True:
+            try:
+                # 关键：-1 表示不落到任何文件，tagname 是内核对象名
+                mm = mmap.mmap(-1, self._size, tagname=self.name)
+            except Exception as e:
+                if time.time() > deadline:
+                    raise RuntimeError(
+                        "无法建立命名共享内存 %s（%s）。若报 tagname 相关错误，"
+                        "说明当前解释器禁用了 mmap 命名段，需改用 TCP 通道。"
+                        % (self.name, e))
+                time.sleep(0.05)
+                continue
+
+            hdr = struct.unpack(_HDR_FMT, mm[:HDR_SIZE])
+
+            if hdr[0] == MAGIC:
+                if hdr[1] != PROTO_VERSION:
+                    mm.close()
+                    raise RuntimeError(
+                        "协议版本不匹配: 对端=%s 本端=%s，请两端同步更新"
+                        % (hdr[1], PROTO_VERSION))
+                if hdr[2] != self.slot_size or hdr[3] != self.capacity:
+                    mm.close()
+                    raise RuntimeError(
+                        "布局不一致: 对端 slot=%s cap=%s，本端 %s/%s"
+                        % (hdr[2], hdr[3], self.slot_size, self.capacity))
+                self._mm = mm
+                if create:
+                    # 上次进程退出后段可能仍在：清空未读数据，序号归零
+                    struct.pack_into(_HDR_FMT, mm, 0, MAGIC, PROTO_VERSION,
+                                     self.slot_size, self.capacity, 0,
+                                     0, 0, 0, _now_ms())
+                return
+
+            if create:
+                struct.pack_into(_HDR_FMT, mm, 0, MAGIC, PROTO_VERSION,
+                                 self.slot_size, self.capacity, 0,
+                                 0, 0, 0, _now_ms())
+                self._mm = mm
+                return
+
+            # 段存在但头部全零：对端还没初始化好，关掉句柄继续等
+            mm.close()
+            if time.time() > deadline:
+                raise RuntimeError(
+                    "等待共享内存 %s 就绪超时（适配器未启动？）" % self.name)
+            time.sleep(0.02)
+
+    # ---------------- 写 ----------------
+    def push(self, obj, timeout=1.0, reserve=0):
+        payload = json.dumps(obj, ensure_ascii=False,
+                             separators=(",", ":")).encode("utf-8")
+        if len(payload) > self.slot_size - 4:
+            raise ValueError("消息 %d 字节超出槽位上限 %d"
+                             % (len(payload), self.slot_size - 4))
+        mm = self._mm
+        deadline = time.monotonic() + timeout
+        while True:
+            w = struct.unpack_from("<Q", mm, OFF_W)[0]
+            r = struct.unpack_from("<Q", mm, OFF_R)[0]
+            if w - r < self.capacity - reserve:
+                pos = HDR_SIZE + (w % self.capacity) * self.slot_size
+                struct.pack_into("<I", mm, pos, len(payload))
+                mm[pos + 4:pos + 4 + len(payload)] = payload
+                depth = w - r + 1
+                if depth > struct.unpack_from("<I", mm, OFF_HIGH)[0]:
+                    struct.pack_into("<I", mm, OFF_HIGH, depth)
+                struct.pack_into("<Q", mm, OFF_W, w + 1)   # 提交屏障
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.001, remaining))
+            if time.monotonic() >= deadline:
+                break
+        self.note_failed_write()
+        return False
+
+    def note_failed_write(self):
+        dropped = struct.unpack_from("<Q", self._mm, OFF_DROP)[0]
+        struct.pack_into("<Q", self._mm, OFF_DROP, dropped + 1)
+
+    # ---------------- 读 ----------------
+    def pop_all(self, limit=None):
+        mm = self._mm
+        w = struct.unpack_from("<Q", mm, OFF_W)[0]
+        r = struct.unpack_from("<Q", mm, OFF_R)[0]
+        if w < r:
+            r = w
+            struct.pack_into("<Q", mm, OFF_R, r)
+        out = []
+        end = w if limit is None else min(w, r + limit)
+        while r < end:
+            pos = HDR_SIZE + (r % self.capacity) * self.slot_size
+            n = struct.unpack_from("<I", mm, pos)[0]
+            r += 1
+            if n <= 0 or n > self.slot_size - 4:
+                self._bad_slots += 1
+                continue
+            raw = bytes(mm[pos + 4:pos + 4 + n])
+            try:
+                msg = json.loads(raw.decode("utf-8"))
+            except Exception:
+                self._bad_slots += 1
+                continue
+            kind = msg.get("t") if isinstance(msg, dict) else None
+            if not isinstance(kind, str) or not kind.strip():
+                self._bad_slots += 1
+                continue
+            out.append(msg)
+        # 无论是否有好槽，读游标都推进到 w，避免坏槽持续导致下轮死循环重读。
+        struct.pack_into("<Q", mm, OFF_R, r)
+        return out
+
+    def heartbeat(self):
+        struct.pack_into("<Q", self._mm, OFF_HB, _now_ms())
+
+    def stats(self):
+        mm = self._mm
+        write = struct.unpack_from("<Q", mm, OFF_W)[0]
+        read = struct.unpack_from("<Q", mm, OFF_R)[0]
+        return {
+            "name": self.name,
+            "write": write,
+            "read": read,
+            "depth": max(0, write - read),
+            "high_water": struct.unpack_from("<I", mm, OFF_HIGH)[0],
+            "capacity": self.capacity,
+            "dropped": struct.unpack_from("<Q", mm, OFF_DROP)[0],
+            "peer_hb": struct.unpack_from("<Q", mm, OFF_HB)[0],
+            "bad_slots": self._bad_slots,
+        }
+
+    def close(self):
+        try:
+            if self._mm is not None:
+                self._mm.close()
+        except Exception:
+            pass
+        self._mm = None
+
+
+# ============================================================
+# 全局状态
+# ============================================================
+class G:
+    pass
+
+
+g = G()
+
+
+def log(msg):
+    """QMT 日志窗只用纯文本，股票和期权使用等宽前缀。"""
+    if not CFG["log"]:
+        return
+    stamp = datetime.datetime.now().strftime("%H:%M:%S")
+    channel = "股票" if CFG["profile"] == "stk" else "期权"
+    prefix = "[%s] [QMT %s] " % (stamp, channel)
+    if not msg.startswith("["):
+        msg = "[提示] " + msg
+    # 宿主可能自带时间前缀，正文按 58 个显示列折行，保留完整委托号。
+    lines = []
+    for line in msg.split("\n"):
+        while len(line.encode("gbk", "replace")) > 58:
+            end = len(line.encode("gbk", "replace")[:58].decode("gbk", "ignore"))
+            split = line.rfind(" ", 0, end + 1)
+            cut = split if split >= end // 2 else end
+            lines.append(line[:cut].rstrip())
+            line = line[cut:].lstrip()
+        lines.append(line)
+    print(prefix + ("\n" + " " * 22).join(lines))
+
+
+def _ensure_state():
+    if getattr(g, "_ready", False):
+        return
+    g._ready = True
+    g.cmd = None
+    g.rpt = None
+    g.rpt_lock = threading.Lock()
+    g.submit_reply_reserved = False
+    g.urgent_q = queue.Queue(maxsize=32)
+    g.order_q = queue.Queue(maxsize=128)
+    g.query_q = queue.Queue(maxsize=128)
+    g.trade_ready = False
+    g.last_acct_push = 0.0
+    g.last_hb = 0.0
+    g.last_cmd_poll = time.monotonic()
+    g.started_at = g.last_cmd_poll
+    g.last_hb_log = None
+    g.cmd_reader_stalled = False
+    g.cmd_bad_slots_logged = 0
+    g.stop_flag = threading.Event()
+    g.thread = None
+    g.cancel_sent = set()
+    g.snapshot_seq = 0
+    g.account = ""
+    g.account_type = __ACCOUNT_TYPE__
+
+
+# ============================================================
+# 后台线程：只读共享内存，往里塞队列
+# ============================================================
+def _cmd_loop():
+    state = g
+    cmd = state.cmd
+    stop_flag = state.stop_flag
+    pending = []
+    try:
+        while not stop_flag.is_set():
+            try:
+                if not pending:
+                    pending = cmd.pop_all(limit=32)
+            except Exception as e:
+                log("[错误] 读取 cmd 失败  %s" % e)
+                stop_flag.wait(0.2)
+                continue
+
+            if stop_flag.is_set():
+                break
+            remaining, blocked = [], set()
+            for m in pending:
+                t = m.get("t")
+                if t == "ORDER":
+                    inbox = state.order_q
+                elif t in ("QUERY", "PING", "CANCEL"):
+                    urgent = t == "CANCEL" or (t == "QUERY" and (
+                        m.get("ipc_recovery") is True or m.get("verify_missing") is True))
+                    inbox = state.urgent_q if urgent else state.query_q
+                else:
+                    continue
+                if inbox not in blocked:
+                    try:
+                        inbox.put_nowait(m)
+                    except queue.Full:
+                        blocked.add(inbox)
+                    else:
+                        continue
+                remaining.append(m)
+            pending = remaining
+            state.last_cmd_poll = time.monotonic()
+            stop_flag.wait(0.005)
+    finally:
+        # 已启动的读线程负责释放 cmd，避免停止回调关闭仍在读取的映射。
+        cmd.close()
+        if stop_flag.is_set():
+            state.cmd = None
+
+
+def _reserve_submit_reply():
+    """给本次报单的 ACK 或错误预留一槽，调用 QMT 时释放锁以允许交易回调。"""
+    try:
+        with g.rpt_lock:
+            if g.stop_flag.is_set() or g.submit_reply_reserved:
+                return False
+            stats = g.rpt.stats()
+            if stats["depth"] >= stats["capacity"]:
+                return False
+            g.submit_reply_reserved = True
+            return True
+    except Exception as exc:
+        log("[错误] 检查报单回报槽失败  %s" % exc)
+        return False
+
+
+def _push_rpt(obj, *, submit_reply=False):
+    try:
+        with g.rpt_lock:
+            if g.stop_flag.is_set():
+                return False
+            try:
+                reserve = 1 if g.submit_reply_reserved and not submit_reply else 0
+                return g.rpt.push(obj, timeout=0, reserve=reserve)
+            except (ValueError, TypeError, OverflowError):
+                g.rpt.note_failed_write()
+                raise
+    except Exception as e:
+        log("[错误] 推送 rpt 失败  %s" % e)
+        return False
+
+
+# ============================================================
+# 主线程：把引擎订单落到 passorder
+# ============================================================
+def _drain_orders(C):
+    for _ in range(32):
+        try:
+            m = g.order_q.get_nowait()
+        except queue.Empty:
+            return
+        _submit(C, m)
+
+
+def _submit(C, m):
+    oid = m.get("oid")
+    action = m.get("action")
+    code = m.get("code")
+    if not isinstance(code, str) or not code.strip():
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True, "msg": "缺少委托合约"})
+        return
+    try:
+        qty = int(m.get("qty", 0))
+    except (TypeError, ValueError, OverflowError):
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                   "msg": "数量字段非法"})
+        return
+
+    if qty <= 0:
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True, "msg": "数量非法 %s" % qty})
+        return
+
+    # 券商报单投资备注（order_remark / m_strRemark）有长度上限：实测约 24 字节，
+    # 中文按 3 字节、英文 1 字节计。oid 作为备注传递、成交回报靠它对回，
+    # 一旦超限被券商截断，成交/委托回报就再也对不上——宁可拒单也不能发。
+    if not isinstance(oid, str) or not oid or len(oid.encode("gbk", errors="ignore")) > 24:
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                   "msg": "报单备注为空、类型错误或超过 24 字节"})
+        log("[拒单] 备注为空、类型错误或超长  oid=%s" % (oid or "<空>"))
+        return
+    if not _is_own_oid(oid):
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                   "msg": "新委托备注与本策略或当前版本不匹配"})
+        return
+
+    kind = m.get("kind")
+    side = m.get("side")
+    if (kind not in ("ETF", "OPT", "HEDGE") or side not in ("BUY", "SELL")
+            or action not in ("OPEN_LONG", "OPEN_SHORT", "CLOSE", "TP_HALF")):
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True, "msg": "未知交易腿、动作或方向"})
+        return
+
+    # 账户隔离：ETF 只能走股票账户，期权只能走期权账户。
+    # 路由错了宁可拒单，也不能把 ETF 订单发到期权账户上。
+    prof = CFG["profile"]
+    need = "stk" if kind == "ETF" else "opt"
+    if prof in ("stk", "opt") and prof != need:
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                   "msg": "账户不匹配：%s 订单不能走 %s 适配器" % (need, prof)})
+        log("[拒单] %s 应走 %s 适配器  oid=%s" % (kind, need, oid))
+        return
+
+    if kind == "ETF":
+        op = CFG["etf_op"]["buy" if side == "BUY" else "sell"]
+    else:
+        # CLOSE 也可能买入期权保护腿，直接使用引擎给出的 side。
+        op = CFG["opt_op"]["open" if side == "BUY" else "close"]
+
+    try:
+        px = float(m.get("price", 0))
+        expires_at = float(m.get("expires_at", 0))
+    except (TypeError, ValueError, OverflowError):
+        px, expires_at = 0, 0
+    pr_type = m.get("pr_type", CFG["pr_type"])
+    if not math.isfinite(px) or px <= 0 or pr_type != 11:
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                   "msg": "委托必须使用有效的指定价"})
+        return
+    if not math.isfinite(expires_at) or expires_at <= time.time():
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                   "msg": "委托已超过提交期限"})
+        return
+
+    if not _reserve_submit_reply():
+        msg = "回报通道无法预留报单结果"
+        _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True, "msg": msg})
+        log("[拒单] %s，委托未提交  oid=%s" % (msg, oid))
+        return
+
+    try:
+        if g.stop_flag.is_set() or time.time() >= expires_at:
+            _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                       "msg": "适配器已停止或委托已超过提交期限"}, submit_reply=True)
+            return
+        try:
+            # run_time 回调中 is_last_bar() 可能为 False，quickTrade=1 会跳过提交。
+            # 按 QMT 的 quickTrade 定义使用 2，调用时直接触发下单。
+            passorder(op, CFG["order_type"], g.account, code, pr_type,
+                      px, qty, QMT_STRATEGY_NAME, 2, oid, C)
+        except Exception as exc:
+            reason, msg = _order_error_category(exc)
+            msg = "订单调用结果未确认，" + msg
+            _push_rpt({"t": "ORDER_ERR", "oid": oid, "msg": msg,
+                       "reason_code": reason}, submit_reply=True)
+            log("[异常] %s  oid=%s" % (msg, oid))
+            return
+        # ACK 表示宿主调用正常返回，券商状态由委托和成交回报确认。
+        _push_rpt({"t": "ORDER_ACK", "oid": oid, "broker_id": ""}, submit_reply=True)
+    finally:
+        with g.rpt_lock:
+            g.submit_reply_reserved = False
+    unit, digits = ("份", 3) if kind == "ETF" else ("张", 4)
+    leg = {"ETF": "ETF", "OPT": "方向认沽", "HEDGE": "保护认沽"}[kind]
+    log("[报单] %s  %s %s  %s %s  限价 %.*f\n"
+        "       %s  op=%d  oid=%s" %
+        (code, "买入" if side == "BUY" else "卖出", leg, format(qty, ","), unit, digits, px,
+         action, op, oid))
+
+
+def _drain_queries(C):
+    _drain_query_queue(C, g.query_q)
+
+
+def _drain_query_queue(C, inbox):
+    for _ in range(16):
+        try:
+            m = inbox.get_nowait()
+        except queue.Empty:
+            return
+        # PING 不带 what 字段。
+        if m.get("t") == "PING":
+            _push_rpt({"t": "PONG", "ts": _now_ms()})
+            continue
+        what = m.get("what", "ACCOUNT")
+        if m.get("t") == "CANCEL" or what == "ORDER":
+            if m.get("profile") == CFG["profile"]:
+                _handle_order_query(C, m)
+        elif what == "OPEN_ORDERS":
+            _push_open_orders(m.get("request_id"))
+        elif what == "EOD_TRADES":
+            _push_eod_trades(m.get("request_id"))
+        elif what == "POSITION":
+            _push_position(C, m.get("request_id"))
+        else:
+            _push_account(C)
+
+
+def _push_account(C):
+    try:
+        acc = get_trade_detail_data(g.account, g.account_type, "account")
+        if not acc:
+            return
+        a = acc[0]
+        _push_rpt({"t": "ACCOUNT",
+                   "source_at": time.time(),
+                   "balance": float(getattr(a, "m_dBalance", 0.0)),
+                   "available": float(a.m_dAvailable),
+                   "market_value": float(getattr(a, "m_dInstrumentValue", 0.0))})
+    except Exception:
+        log("[错误] 账户查询失败或资金字段不完整")
+
+
+#__IF_OPT__
+def _option_side_flag(position):
+    value = getattr(position, "m_eSideFlag", None)
+    if type(value) is int and ord("0") <= value <= ord("2"):
+        value -= ord("0")
+    elif isinstance(value, (str, bytes)) and value in ("0", "1", "2", b"0", b"1", b"2"):
+        value = int(value)
+    return value if type(value) is int and value in (0, 1, 2) else None
+#__ENDIF__
+
+
+def _push_position(C, request_id=None):
+    try:
+        rows = get_trade_detail_data(g.account, g.account_type, "position")
+        items = []
+        for p in rows or []:
+            item = {
+                "code": "%s.%s" % (getattr(p, "m_strInstrumentID", ""),
+                                   getattr(p, "m_strExchangeID", "")),
+                "name": getattr(p, "m_strInstrumentName", "") or "",
+                "volume": int(getattr(p, "m_nVolume", 0)),
+                "can_use": int(getattr(p, "m_nCanUseVolume", 0)),
+                "cost": float(getattr(p, "m_dOpenPrice", 0.0)),
+                "market_value": float(getattr(p, "m_dMarketValue", 0.0)),
+            }
+            #__IF_OPT__
+            item["side_flag"] = _option_side_flag(p)
+            #__ELSE__
+            item["direction"] = int(getattr(p, "m_nDirection", 0) or 0)
+            #__ENDIF__
+            items.append(item)
+        if rows is None:
+            return
+        _push_snapshot("POSITION", request_id, items)
+    except Exception as e:
+        log("[错误] 推送持仓失败  %s" % e)
+
+
+def _push_snapshot(kind, request_id, items):
+    g.snapshot_seq += 1
+    snapshot = "%s-%s" % (_now_ms(), g.snapshot_seq)
+    total = len(items) or 1
+    for part in range(total):
+        if not _push_rpt({"t": kind, "items": items[part:part + 1],
+                          "request_id": request_id, "snapshot": snapshot,
+                          "part": part, "total": total}):
+            break
+
+
+# ============================================================
+# QMT 回调：成交与委托
+# ============================================================
+_STRATEGY_OID = re.compile(r"J[A-Za-z0-9_-]{22}")
+_LEGACY_TAGGED_OID = re.compile(r"I[A-Za-z0-9_-]{22}")
+_LEGACY_UNTAGGED_OID = re.compile(r"(?:OPEN_LONG|OPEN_SHORT|CLOSE|TP_HALF)_\d{8}_\d+")
+
+
+def _is_own_oid(oid):
+    return (isinstance(oid, str) and bool(_STRATEGY_OID.fullmatch(oid))
+            and oid[1:13] == _strategy_tag(CFG["strategy_id"]))
+
+
+def _is_legacy_candidate(oid):
+    return (isinstance(oid, str) and bool(_LEGACY_TAGGED_OID.fullmatch(oid))
+            and oid[1:3] == _legacy_strategy_tag(CFG["strategy_id"]))
+
+
+def _broker_id(row):
+    value = str(getattr(row, "m_strOrderSysID", "") or "").strip()
+    return "" if value in ("-1", "0") else value
+
+
+def _order_code(row):
+    instrument = getattr(row, "m_strInstrumentID", "")
+    exchange = getattr(row, "m_strExchangeID", "")
+    return "%s.%s" % (instrument, exchange) if instrument and exchange else ""
+
+
+def _contract_identity(code):
+    instrument, _, suffix = code.partition(".")
+    if len(instrument) == 8 and instrument.isdigit() and suffix in ("SHO", "SZO"):
+        return code[:-1]
+    return code
+
+
+def _own_account(row):
+    account = getattr(row, "m_strAccountID", "") or g.account
+    return str(account) == str(g.account)
+
+
+def _order_error_category(error):
+    # 原始文本可能包含账号、资金余额或路径，只输出固定分类。
+    value = str(error).lower()
+    if any(s in value for s in ("资金不足", "余额不足", "可用金额不足", "可用资金不够",
+                                "insufficient funds", "insufficient cash")):
+        return "funds", "可用资金不足"
+    if any(s in value for s in ("持仓不足", "可卖数量不足", "可用股份不足", "证券不足", "可平仓量不足")):
+        return "position", "可用持仓不足"
+    if any(s in value for s in ("价格超限", "价格无效", "价格不合法", "委托价格异常", "超出涨跌停")):
+        return "price", "委托价格异常"
+    return "unknown", "原因未识别"
+
+
+def _order_report(oid, row, source):
+    filled = getattr(row, "m_nVolumeTraded", None)
+    qty = getattr(row, "m_nVolumeTotalOriginal", None)
+    report = {"t": "ORDER_ST", "oid": oid, "broker_id": _broker_id(row),
+              "code": _order_code(row), "status": int(getattr(row, "m_nOrderStatus", 0)),
+              "broker_qty": int(qty) if qty is not None else None,
+              "filled": int(filled) if filled is not None else None, "source": source,
+              "legacy_tag": not oid.startswith("J")}
+    if report["status"] == 57:
+        report["reason_code"] = _order_error_category(getattr(row, "m_strCancelInfo", ""))[0]
+    return report
+
+
+def _push_open_orders(request_id):
+    if not request_id:
+        return
+    try:
+        if not g.account or not get_trade_detail_data(g.account, g.account_type, "account"):
+            raise RuntimeError("账户缓存未就绪")
+        items = []
+        for row in _order_rows("order", "", False):
+            oid = getattr(row, "m_strRemark", "") or ""
+            if not (_is_own_oid(oid) or _is_legacy_candidate(oid)) or not _own_account(row):
+                continue
+            if getattr(row, "m_nOrderStatus", 0) in (53, 54, 56, 57):
+                continue
+            report = _order_report(oid, row, "scan")
+            report["day"] = str(getattr(row, "m_strInsertDate", "") or "").replace("-", "")
+            items.append(report)
+        _push_snapshot("OPEN_ORDERS", request_id, items)
+    except Exception:
+        _push_rpt({"t": "OPEN_ORDERS", "request_id": request_id, "error": "未结委托查询异常"})
+
+
+def _push_eod_trades(request_id):
+    """独立只读快照，不能把收盘查询结果重新投递给成交处理器。"""
+    if not isinstance(request_id, str) or not request_id.startswith("eod-"):
+        return
+    try:
+        items = []
+        for kind in ("order", "deal"):
+            for row in _order_rows(kind, "", False):
+                oid = getattr(row, "m_strRemark", "") or ""
+                if not _is_own_oid(oid) or not _own_account(row):
+                    continue
+                item = _order_report(oid, row, "eod") if kind == "order" else _deal_data(oid, row)
+                if not item:
+                    raise ValueError("成交编号缺失")
+                items.append(item)
+        _push_snapshot("EOD_TRADES", request_id, items)
+    except Exception as exc:
+        _push_rpt({"t": "EOD_TRADES", "request_id": request_id, "error": type(exc).__name__})
+
+
+def _deal_data(oid, row):
+    trade_id = str(getattr(row, "m_strTradeID", "") or "").strip()
+    if not trade_id:
+        log("[待核] 成交编号缺失，等待可核验成交明细  oid=%s" % oid)
+        return False
+    trade_day = str(getattr(row, "m_strTradeDate", "") or "").replace("-", "")
+    if len(trade_day) != 8 or not trade_day.isdigit():
+        trade_day = ""
+    report = {"t": "DEAL", "oid": oid, "broker_id": _broker_id(row),
+              "deal_id": trade_id, "code": _order_code(row), "legacy_tag": not oid.startswith("J"),
+              "qty": int(getattr(row, "m_nVolume", 0)),
+              "price": float(getattr(row, "m_dPrice", 0.0)),
+              "ts": trade_day + str(getattr(row, "m_strTradeTime", "") or "").replace(":", "")
+                    if trade_day else ""}
+    # 只接受成交对象上的逐笔费用。部分柜台用零占位，交给引擎估算。
+    # 本策略仅买入开仓、卖出平仓。股票的 m_nDirection 无法区分买卖。
+    offset = getattr(row, "m_nOffsetFlag", None)
+    if offset in (48, 49):
+        report["side"] = "BUY" if offset == 48 else "SELL"
+    amount = getattr(row, "m_dTradeAmount", None)
+    if type(amount) in (int, float) and 0 < amount < math.inf:
+        report["amount"] = amount
+    for field in ("m_dCommission", "m_dComission"):
+        value = getattr(row, field, None)
+        if type(value) in (float, int) and 0 < value < math.inf:
+            report.update(fee=value, fee_source=field)
+            break
+    return report
+
+
+def _deal_report(oid, row, replay_id=None):
+    report = _deal_data(oid, row)
+    if not report:
+        return False
+    if replay_id:
+        report["replay_id"] = replay_id
+    return _push_rpt(report)
+
+
+def _order_rows(kind, day, historical):
+    if not historical:
+        rows = get_trade_detail_data(g.account, g.account_type, kind, QMT_STRATEGY_NAME)
+        if rows is None:
+            raise RuntimeError("交易缓存未就绪")
+        return rows
+    if not _has_api("get_history_trade_detail_data"):
+        raise RuntimeError("宿主没有历史交易查询接口")
+    days = get_history_trade_detail_data(g.account, g.account_type, kind, day, day)
+    if days is None:
+        raise RuntimeError("历史交易缓存未就绪")
+    rows = []
+    for item in days:
+        if isinstance(item, (list, tuple)):
+            for value in item[1:]:
+                if isinstance(value, (list, tuple)):
+                    rows.extend(value)
+                else:
+                    rows.append(value)
+        else:
+            rows.append(item)
+    return rows
+
+
+def _matching_orders(rows, oid, day, code, broker_id):
+    return [row for row in rows if _own_account(row)
+            and getattr(row, "m_strRemark", "") == oid
+            and (not day or str(getattr(row, "m_strInsertDate", "") or day).replace("-", "") == day)
+            and (not code or _contract_identity(_order_code(row)) == _contract_identity(code))
+            and (not broker_id or _broker_id(row) == broker_id)]
+
+
+def _verify_missing_order(oid, day, request_id):
+    # 自动恢复需要逐一核对委托与成交，查询失败和查到记录都不是缺席证据。
+    result = {"t": "ORDER_LOOKUP", "oid": oid, "request_id": request_id,
+              "absent": False, "found": False}
+    try:
+        market_tz = datetime.timezone(datetime.timedelta(hours=8))
+        today = datetime.datetime.now(market_tz).date()
+        if len(day) != 8 or not day.isdigit():
+            raise ValueError("原委托交易日格式无效")
+        order_day = datetime.datetime.strptime(day, "%Y%m%d").date()
+        if order_day > today:
+            raise ValueError("原委托交易日无效")
+        if not get_trade_detail_data(g.account, g.account_type, "account"):
+            raise RuntimeError("账户缓存未就绪")
+        for historical in ((False, True) if order_day < today else (False,)):
+            for kind in ("order", "deal"):
+                rows = _order_rows(kind, day, historical)
+                if not isinstance(rows, (list, tuple)):
+                    raise ValueError("交易明细格式无效")
+                own_rows = [row for row in rows if _own_account(row)]
+                if any(getattr(row, "m_strRemark", "") == oid for row in own_rows):
+                    result["found"] = True
+                    _push_rpt(result)
+                    return
+                if any(not hasattr(row, "m_strRemark") for row in own_rows):
+                    raise ValueError("交易明细缺少投资备注字段")
+                if not historical and any(not isinstance(row.m_strRemark, str)
+                                          or not row.m_strRemark.strip() for row in own_rows):
+                    raise ValueError("当日策略明细备注为空，无法排除关联")
+        result["absent"] = True
+    except Exception:
+        result["error"] = "委托与成交查询未完成"
+    _push_rpt(result)
+
+
+def _handle_order_query(C, message):
+    oid = message.get("oid", "")
+    if not g.account or not isinstance(oid, str):
+        return
+    # 查询请求来自绑定的引擎，旧编号按完整备注与券商记录核对。
+    if not (_is_own_oid(oid) or _is_legacy_candidate(oid) or _LEGACY_UNTAGGED_OID.fullmatch(oid)):
+        return
+    day = message.get("day", "")
+    code = message.get("code", "")
+    broker_id = message.get("broker_id", "")
+    cancel_requested = message.get("t") == "CANCEL"
+    replay_id = message.get("replay_id") if not cancel_requested else None
+    if not cancel_requested and message.get("verify_missing") is True and message.get("request_id"):
+        _verify_missing_order(oid, day, message["request_id"])
+        return
+    result = {"t": "CANCEL_RESULT", "oid": oid, "broker_id": broker_id, "accepted": False}
+    try:
+        rows = _matching_orders(_order_rows("order", day, False), oid, day, code, broker_id)
+        historical = bool(not cancel_requested and not rows and len(day) == 8
+                          and day.isdigit() and day < datetime.datetime.now().strftime("%Y%m%d"))
+        if historical:
+            rows = _matching_orders(_order_rows("order", day, True), oid, day, code, broker_id)
+        if len(rows) != 1:
+            msg = "委托匹配到 %d 条" % len(rows)
+            if cancel_requested:
+                _push_rpt(dict(result, msg=msg))
+            else:
+                _push_rpt({"t": "ORDER_QUERY_ERR", "oid": oid, "msg": msg, "missing": not rows})
+            return
+
+        row = rows[0]
+        report = _order_report(oid, row, "query")
+        if cancel_requested:
+            confirmed_id = report["broker_id"]
+            if oid in g.cancel_sent and confirmed_id and confirmed_id == broker_id:
+                _push_rpt(dict(result, accepted=True))
+                return
+            status = report["status"]
+            if (not confirmed_id or confirmed_id != broker_id or status not in (48, 49, 50, 55)
+                    or report["filled"] is None):
+                _push_rpt(dict(result, msg="委托号、状态或运行模式不允许撤单"))
+                return
+            # 以复查结果为准。未报、待报必须由宿主明确确认可撤。
+            if _has_api("can_cancel_order"):
+                try:
+                    allowed = can_cancel_order(confirmed_id, g.account, g.account_type)
+                except Exception:
+                    _push_rpt(dict(result, msg="宿主可撤查询异常，等待复查"))
+                    return
+                if not allowed or (status in (48, 49) and allowed is not True):
+                    _push_rpt(dict(result, msg="宿主未确认可撤"))
+                    return
+            elif status in (48, 49):
+                _push_rpt(dict(result, msg="未报或待报委托缺少宿主可撤确认"))
+                return
+            accepted = bool(cancel(confirmed_id, g.account, g.account_type, C))
+            if accepted:
+                g.cancel_sent.add(oid)
+            _push_rpt(dict(result, accepted=accepted, msg="" if accepted else "QMT 未发出撤单"))
+            return
+
+        if replay_id:
+            report["replay_id"] = replay_id
+        sent = _push_rpt(report)
+        if replay_id and not sent:
+            return
+        if report["filled"]:
+            confirmed_id = report["broker_id"]
+            deal_rows = _order_rows("deal", day, historical)
+            if day and not historical and day < datetime.datetime.now().strftime("%Y%m%d"):
+                if _has_api("get_history_trade_detail_data"):
+                    deal_rows = list(deal_rows) + _order_rows("deal", day, True)
+            for deal in deal_rows:
+                remark = getattr(deal, "m_strRemark", "") or ""
+                trade_day = str(getattr(deal, "m_strTradeDate", "") or "").replace("-", "")
+                same_order = remark == oid or (not remark and confirmed_id
+                                              and _broker_id(deal) == confirmed_id
+                                              and (not day or trade_day == day))
+                if (same_order and _own_account(deal)
+                        and _contract_identity(_order_code(deal)) == _contract_identity(report["code"])
+                        and (not confirmed_id or _broker_id(deal) == confirmed_id)):
+                    sent = _deal_report(oid, deal, replay_id)
+                    if replay_id and not sent:
+                        return
+        if replay_id and report["filled"] is not None:
+            _push_rpt({"t": "ORDER_REPLAY_DONE", "oid": oid, "replay_id": replay_id})
+    except Exception:
+        if cancel_requested:
+            _push_rpt(dict(result, msg="撤单查询或调用异常"))
+        else:
+            _push_rpt({"t": "ORDER_QUERY_ERR", "oid": oid, "msg": "委托查询异常"})
+
+
+def deal_callback(*args):
+    try:
+        row = args[-1]
+        remark = getattr(row, "m_strRemark", "") or ""
+        if (_is_own_oid(remark) or _is_legacy_candidate(remark)) and _own_account(row):
+            _deal_report(remark, row)
+    except Exception as e:
+        log("[错误] deal_callback 解析失败  %s" % e)
+
+
+def orderError_callback(ContextInfo, orderArgs, errMsg):
+    """异常可能发生在 ACK 前后。只转发可准确归属的线索，交由引擎查询。"""
+    try:
+        account = getattr(orderArgs, "accountID", None)
+        code = getattr(orderArgs, "orderCode", "")
+        name = getattr(orderArgs, "strategyName", "")
+        strategy, _, oid = name.partition("_&&&_")
+        suffix = "_&&&_QMT_ADAPTER_" + CFG["profile"].upper()
+        if oid.endswith(suffix):
+            oid = oid[:-len(suffix)]
+        pattern = r"[0-9]{6}\.(SH|SZ)" if CFG["profile"] == "stk" else r"[0-9]{8}\.(SH|SZ)O?"
+        if (not g.account or account is None or str(account) != str(g.account)
+                or strategy != QMT_STRATEGY_NAME or not _is_own_oid(oid)
+                or not isinstance(code, str) or not re.fullmatch(pattern, code)):
+            log("[异常] 下单异常无法确认账户、策略、备注或合约，忽略回调")
+            return
+        reason, msg = _order_error_category(errMsg)
+        _push_rpt({"t": "ORDER_ERR", "source": "order_error_callback", "oid": oid,
+                   "code": code, "reason_code": reason, "msg": msg})
+        now = time.monotonic()
+        notices = getattr(g, "error_notices", {})
+        if now - notices.get((oid, reason), float("-inf")) >= 60:
+            g.error_notices = {k: t for k, t in notices.items() if now - t < 60}
+            g.error_notices[oid, reason] = now
+            log("[异常] %s  %s，等待核对委托  oid=%s" % (code, msg, oid))
+    except Exception:
+        log("[异常] 下单异常回调解析或转发失败")
+
+
+def order_callback(*args):
+    try:
+        row = args[-1]
+        remark = getattr(row, "m_strRemark", "") or ""
+        if (_is_own_oid(remark) or _is_legacy_candidate(remark)) and _own_account(row):
+            _push_rpt(_order_report(remark, row, "callback"))
+    except Exception as e:
+        log("[错误] order_callback 解析失败  %s" % e)
+
+
+# ============================================================
+# 生命周期
+# ============================================================
+def _has_api(name):
+    """QMT 的 passorder / get_trade_detail_data 来自宿主注入，
+    不同版本可能挂在 globals 或 builtins 上，两边都探一下。"""
+    if name in globals():
+        return callable(globals()[name])
+    try:
+        import builtins
+        return callable(getattr(builtins, name, None))
+    except Exception:
+        return False
+
+
+def init(C):
+    _ensure_state()
+
+    # 部署自检：这个文件只允许作为 __PROFILE__ 运行。
+    #__IF_OPT__
+    # 改错 profile 会让它连到股票通道，期权回报会被引擎当成 ETF 处理。
+    if CFG["profile"] != "opt":
+        raise RuntimeError("qmt_adapter_opt.py 的 profile 必须是 opt")
+    #__ELSE__
+    # 改错 profile 会让它连到期权通道，两个适配器互相抢报文。
+    if CFG["profile"] != "stk":
+        raise RuntimeError("qmt_adapter_stk.py 的 profile 必须是 stk")
+    if str(CFG["account_type"]).upper() != "STOCK":
+        raise RuntimeError("qmt_adapter_stk.py 的 account_type 必须是 STOCK")
+    #__ENDIF__
+
+    # 账号解析优先级：CFG 显式填写 > QMT 注入的全局量
+    # 注意顺序反了会踩坑：有些版本注入的 account 是空串或占位符，
+    # 用 `globals().get("account") or CFG[...]` 就永远读不到 CFG。
+    g.account = CFG["account"] or globals().get("account") or ""
+    #__IF_OPT__
+    g.account_type = str(CFG["account_type"] or globals().get("accountType")
+                         or "STOCK_OPTION").strip().upper()
+    if g.account_type == "OPTION":
+        g.account_type = "STOCK_OPTION"
+    if g.account_type != "STOCK_OPTION":
+        raise RuntimeError("期权适配器 account_type 必须是 STOCK_OPTION")
+    #__ELSE__
+    g.account_type = (CFG["account_type"] or globals().get("accountType")
+                      or "STOCK")
+    #__ENDIF__
+
+    if not str(g.account).strip():
+        log("[警告] 资金账号为空，账户/持仓查询会全部失败。"
+            "请填 CFG['account']，或在策略顶部定义 account = '你的账号'")
+
+    if getattr(C, "do_back_test", False):
+        raise RuntimeError("QMT 交易适配器要求交易模式")
+    if not callable(getattr(C, "run_time", None)):
+        raise RuntimeError("QMT 交易适配器要求 ContextInfo.run_time")
+    # 检查交易宿主提供的接口。
+    for fn in ("passorder", "get_trade_detail_data", "cancel"):
+        if not _has_api(fn):
+            log("[警告] 未找到宿主接口 %s，请确认策略是在【交易】模式运行，"
+                "且 QMT 已登录交易账号" % fn)
+    # can_cancel_order 是可选宿主接口，缺失时继续核验原委托并使用 cancel 的返回值。
+    if not _has_api("can_cancel_order"):
+        log("[提示] 宿主未提供 can_cancel_order，仅对复查状态为 50/55 的委托尝试撤单")
+
+    if g.account:
+        C.set_account(g.account)
+
+    # 适配器是共享内存段的持有方：引擎可以随时重启后重新 attach
+    ch = channels(CFG["profile"], CFG.get("strategy_id", ""))
+    g.cmd = ShmRing(ch["cmd"][0], ch["cmd"][1], ch["cmd"][2], create=True)
+    g.rpt = ShmRing(ch["rpt"][0], ch["rpt"][1], ch["rpt"][2], create=True)
+
+    g.thread = threading.Thread(target=_cmd_loop, name="cmd_reader", daemon=True)
+    try:
+        g.thread.start()
+        # QMT 由宿主线程运行定时器，委托执行与行情到达解耦。
+        C.run_time("trade_tick", "1nSecond", "2020-01-01 00:00:00")
+    except Exception:
+        stop(C)
+        raise
+
+
+def handlebar(C):
+    pass
+
+
+def _log_heartbeat():
+    interval = CFG["heartbeat_log_sec"]
+    if not CFG["log"] or interval <= 0:
+        return
+    now = time.monotonic()
+    if g.last_hb_log is not None and now - g.last_hb_log < interval:
+        return
+    g.last_hb_log = now
+    reader = "未启动" if g.thread is None else ("停滞" if g.cmd_reader_stalled else "正常")
+    minutes, seconds = divmod(max(0, int(now - g.started_at)), 60)
+    hours, minutes = divmod(minutes, 60)
+    queues = (g.urgent_q.qsize(), g.order_q.qsize(), g.query_q.qsize())
+    pending = "队列空" if not any(queues) else "待处理  紧急 %d  委托 %d  查询 %d" % queues
+    log("[心跳] %02d:%02d:%02d  |  就绪%s  |  读取%s  |  %s"
+        % (hours, minutes, seconds, "已发送" if g.trade_ready else "待发送", reader, pending))
+
+
+def trade_tick(C):
+    stop_flag = getattr(g, "stop_flag", None)
+    if stop_flag is None or stop_flag.is_set():
+        return
+    if not g.trade_ready:
+        g.trade_ready = _push_rpt({"t": "READY", "profile": CFG["profile"], "ver": PROTO_VERSION})
+        if g.trade_ready:
+            log("[就绪] 交易定时器已启动  profile=%s" % CFG["profile"])
+
+    _drain_query_queue(C, g.urgent_q)
+    _drain_orders(C)
+    _drain_queries(C)
+
+    now = time.time()
+    if now - g.last_acct_push >= CFG["account_push_sec"]:
+        g.last_acct_push = now
+        _push_account(C)
+        _push_position(C)
+
+    if now - g.last_hb >= CFG["heartbeat_sec"]:
+        g.last_hb = now
+        g.rpt.heartbeat()
+        bad_slots = g.cmd._bad_slots
+        if bad_slots != g.cmd_bad_slots_logged:
+            g.cmd_bad_slots_logged = bad_slots
+            log("[链路] cmd 已跳过坏槽 %d 个" % bad_slots)
+        stalled = g.thread is not None and (
+            not g.thread.is_alive()
+            or time.monotonic() - g.last_cmd_poll >= 8 * CFG["heartbeat_sec"])
+        if stalled != g.cmd_reader_stalled:
+            g.cmd_reader_stalled = stalled
+            log("[警告] cmd 读取停滞" if stalled else "[恢复] cmd 恢复读取")
+        _log_heartbeat()
+
+
+def _stop_stats(ring):
+    if ring is None:
+        return "-"
+    try:
+        sample = ring.stats()
+        return ("队列 {depth}/{capacity}  峰值 {high_water}  丢包 {dropped}  坏槽 {bad_slots}"
+                "\n           写入 {write}  读取 {read}  对端心跳 {peer_hb}").format(**sample)
+    except Exception as exc:
+        return "不可用 (%s)" % type(exc).__name__
+
+
+def stop(C):
+    stop_flag = getattr(g, "stop_flag", None)
+    if stop_flag is None or stop_flag.is_set():
+        return
+    stop_flag.set()
+    cmd, rpt, reader = g.cmd, g.rpt, g.thread
+    stats = (_stop_stats(cmd), _stop_stats(rpt)) if CFG["log"] else None
+    reader_pending = False
+    try:
+        if reader is None or reader.ident is None:
+            if cmd is not None:
+                cmd.close()
+            g.cmd = None
+        else:
+            if reader is not threading.current_thread():
+                reader.join(timeout=1.0)
+            reader_pending = reader.is_alive()
+            if not reader_pending:
+                g.cmd = None
+    finally:
+        with g.rpt_lock:
+            if rpt is not None:
+                rpt.close()
+            g.rpt = None
+    if stats is not None:
+        suffix = "\n       cmd 将在读线程退出时释放" if reader_pending else ""
+        try:
+            log("[停止] cmd %s\n       rpt %s%s" % (stats[0], stats[1], suffix))
+        except (OSError, ValueError):
+            pass

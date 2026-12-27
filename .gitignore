@@ -1,0 +1,28 @@
+/tqsdk.local.json
+/config.local.json
+/config_local.py
+
+# 生成的 QMT 部署脚本包含账户号和本机共享内存后缀。
+/qmt_adapter_stk.py
+/qmt_adapter_opt.py
+
+# 运行状态、日志和工具缓存。
+/state/
+/.workbuddy/
+__pycache__/
+/.pytest_cache/
+/.ruff_cache/
+/.venv/
+/dist/
+/.coverage
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+/output/
+/tmp/
+.env
+.env.*
+*.log
+*.jsonl
+*.pyc
+*.zip
