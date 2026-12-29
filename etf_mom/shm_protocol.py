@@ -15,7 +15,7 @@
 #
 # 【并发前提】
 #   每个段只有一个写进程：写者先写载荷再提交 write_seq，
-#   读者先读 write_seq 再读载荷。x86 上对齐 8 字节存储是原子的。
+#   读者先读 write_seq 再读载荷。Windows x64 上对齐 8 字节存储是原子的。
 #   要支持多写者必须加锁，不要指望"看起来没出问题"。
 #
 # 【注意】QMT 侧 qmt_adapter.py 内联了同一套布局（不 import 本文件），
@@ -115,6 +115,27 @@ def usable_put_delta(value):
     return None
 
 
+# Windows x64，单写单读。用对齐的原生整数一次读写，避免 pack_into
+# 在提交前清零。只用临时视图，避免长期导出缓冲区妨碍 mmap.close()。
+def _load64(mm, offset):
+    return memoryview(mm)[offset:offset + 8].cast("Q")[0]
+
+
+def _store64(mm, offset, value):
+    memoryview(mm)[offset:offset + 8].cast("Q")[0] = value
+
+
+def _init_header(mm, slot_size, capacity):
+    # 创建者负责同时重置两个游标，完整初始化后才发布就绪标记。
+    _store64(mm, 0, 0)
+    _store64(mm, OFF_W, 0)
+    _store64(mm, OFF_R, 0)
+    _store64(mm, OFF_DROP, 0)
+    _store64(mm, OFF_HB, _now_ms())
+    struct.pack_into("<IIII", mm, 8, PROTO_VERSION, slot_size, capacity, 0)
+    _store64(mm, 0, int.from_bytes(MAGIC, "little"))
+
+
 class ShmRing(object):
     """
     单写单读环形队列，落在命名共享内存段上。
@@ -165,15 +186,11 @@ class ShmRing(object):
                 self._mm = mm
                 if create:
                     # 上次进程退出后段可能仍在：清空未读数据，序号归零
-                    struct.pack_into(_HDR_FMT, mm, 0, MAGIC, PROTO_VERSION,
-                                     self.slot_size, self.capacity, 0,
-                                     0, 0, 0, _now_ms())
+                    _init_header(mm, self.slot_size, self.capacity)
                 return
 
             if create:
-                struct.pack_into(_HDR_FMT, mm, 0, MAGIC, PROTO_VERSION,
-                                 self.slot_size, self.capacity, 0,
-                                 0, 0, 0, _now_ms())
+                _init_header(mm, self.slot_size, self.capacity)
                 self._mm = mm
                 return
 
@@ -185,6 +202,16 @@ class ShmRing(object):
                     "等待共享内存 %s 就绪超时（适配器未启动？）" % self.name)
             time.sleep(0.02)
 
+    def _cursors(self):
+        mm = self._mm
+        # 跨进程采样可能跨越一次重建或一次整环读写，异常时重新取样。
+        for _ in range(3):
+            r = _load64(mm, OFF_R)
+            w = _load64(mm, OFF_W)
+            if 0 <= w - r <= self.capacity and mm[:8] == MAGIC:
+                return w, r, True
+        return w, r, False
+
     # ---------------- 写 ----------------
     def push(self, obj, timeout=1.0, reserve=0):
         payload = json.dumps(obj, ensure_ascii=False,
@@ -195,16 +222,18 @@ class ShmRing(object):
         mm = self._mm
         deadline = time.monotonic() + timeout
         while True:
-            w = struct.unpack_from("<Q", mm, OFF_W)[0]
-            r = struct.unpack_from("<Q", mm, OFF_R)[0]
-            if w - r < self.capacity - reserve:
+            w, r, valid = self._cursors()
+            if valid and w - r < self.capacity - reserve:
                 pos = HDR_SIZE + (w % self.capacity) * self.slot_size
                 struct.pack_into("<I", mm, pos, len(payload))
                 mm[pos + 4:pos + 4 + len(payload)] = payload
+                if _load64(mm, OFF_W) != w or mm[:8] != MAGIC:
+                    break
                 depth = w - r + 1
-                if depth > struct.unpack_from("<I", mm, OFF_HIGH)[0]:
-                    struct.pack_into("<I", mm, OFF_HIGH, depth)
-                struct.pack_into("<Q", mm, OFF_W, w + 1)   # 提交屏障
+                high = memoryview(mm)[OFF_HIGH:OFF_HIGH + 4].cast("I")
+                if depth > high[0]:
+                    high[0] = depth
+                _store64(mm, OFF_W, w + 1)
                 return True
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -212,19 +241,19 @@ class ShmRing(object):
             time.sleep(min(0.001, remaining))
             if time.monotonic() >= deadline:
                 break
-        d = struct.unpack_from("<Q", mm, OFF_DROP)[0]
-        struct.pack_into("<Q", mm, OFF_DROP, d + 1)
+        self.note_failed_write()
         return False
+
+    def note_failed_write(self):
+        _store64(self._mm, OFF_DROP, _load64(self._mm, OFF_DROP) + 1)
 
     # ---------------- 读 ----------------
     def pop_all(self, limit=None):
         mm = self._mm
-        w = struct.unpack_from("<Q", mm, OFF_W)[0]
-        r = struct.unpack_from("<Q", mm, OFF_R)[0]
-        if w < r:
-            # 对端重启后序号归零
-            r = w
-            struct.pack_into("<Q", mm, OFF_R, r)
+        w, r, valid = self._cursors()
+        if not valid or w == r:
+            return []
+        start = r
         out = []
         end = w if limit is None else min(w, r + limit)
         while r < end:
@@ -245,30 +274,33 @@ class ShmRing(object):
                 self._bad_slots += 1
                 continue
             out.append(msg)
-        # 无论是否有好槽，读游标都推进到批次末尾，坏槽跳过后不再重读同一批。
-        struct.pack_into("<Q", mm, OFF_R, r)
+        # 对端重建时废弃旧批次。读者绝不根据一次异常采样回退读游标。
+        current, read, valid = self._cursors()
+        if not valid or read != start or current < w:
+            return []
+        _store64(mm, OFF_R, r)
         return out
 
     def heartbeat(self):
-        struct.pack_into("<Q", self._mm, OFF_HB, _now_ms())
+        _store64(self._mm, OFF_HB, _now_ms())
 
     def peer_alive(self, max_age_ms=5000):
-        hb = struct.unpack_from("<Q", self._mm, OFF_HB)[0]
+        hb = _load64(self._mm, OFF_HB)
         return hb > 0 and (_now_ms() - hb) <= max_age_ms
 
     def stats(self):
         mm = self._mm
-        write = struct.unpack_from("<Q", mm, OFF_W)[0]
-        read = struct.unpack_from("<Q", mm, OFF_R)[0]
+        write, read, valid = self._cursors()
         return {
+            "cursor_valid": valid,
             "name": self.name,
             "write": write,
             "read": read,
-            "depth": max(0, write - read),
+            "depth": write - read if valid else 0,
             "high_water": struct.unpack_from("<I", mm, OFF_HIGH)[0],
             "capacity": self.capacity,
-            "dropped": struct.unpack_from("<Q", mm, OFF_DROP)[0],
-            "peer_hb": struct.unpack_from("<Q", mm, OFF_HB)[0],
+            "dropped": _load64(mm, OFF_DROP),
+            "peer_hb": _load64(mm, OFF_HB),
             "bad_slots": self._bad_slots,
         }
 

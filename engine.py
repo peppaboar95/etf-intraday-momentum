@@ -5321,22 +5321,13 @@ def _heartbeat_book(now, budget):
     }
 
 
-def _heartbeat(now):
-    """共享运行状态只列一次，每个启用标的独立展示持仓、敞口和资金。"""
-    if not CFG.get("heartbeat_enabled", True):
-        return
-    interval = float(CFG.get("heartbeat_interval", 30.0) or 0)
-    if interval <= 0:
-        return
-    if now - getattr(g, "_last_heartbeat", 0.0) < interval:
-        return
-    g._last_heartbeat = now
-    synced = "对账完成" if g.pos_synced else "接管中(禁交易)"
-    # 链路可观测：坏槽 / 写满丢包 / handler 异常计数（行情/回报静默丢数据的征兆）。
-    bad_slots = dropped = 0
-    bad_by_channel = {}
+LINK_QUIET_SECONDS = 10.0
+
+
+def _sample_links(now):
+    """按 tick 采样，按通道记录异常起止。交易回报缺口仍由 _check_rpt_gaps 独立处理。"""
+    samples = {"bus": {"error_count": int(getattr(g.bus, "error_count", 0))}}
     stalled = []
-    occupancy = {}
     if g.gw is not None:
         gws = getattr(g.gw, "gws", None)
         gateways = gws.values() if isinstance(gws, dict) else (g.gw,)
@@ -5353,22 +5344,71 @@ def _heartbeat(now):
                     continue
                 try:
                     st = ring.stats()
-                    bad = int(st.get("bad_slots", 0))
-                    bad_slots += bad
-                    lost = int(st.get("dropped", 0))
-                    dropped += lost
-                    channel = prefix + kind
-                    if "capacity" in st:
-                        previous = g.ipc_drop_samples.get(channel, 0)
-                        occupancy[channel] = (st["depth"], st["capacity"], st["high_water"],
-                                              lost - previous if lost >= previous else lost)
-                        g.ipc_drop_samples[channel] = lost
-                    if bad:
-                        bad_by_channel[channel] = bad
+                    if isinstance(st, dict):
+                        # 审计只允许通道别名和数值，不能写入含私有后缀的共享内存名。
+                        samples[prefix + kind] = {k: st[k] for k in (
+                            "write", "read", "depth", "capacity", "high_water", "cursor_valid",
+                            "dropped", "bad_slots") if k in st}
                 except Exception:
-                    pass
-    err_count = int(getattr(g.bus, "error_count", 0))
-    anomaly = bad_slots + dropped + err_count
+                    samples[prefix + kind] = {"stats_unavailable": True}
+
+    started = {}
+    for channel, sample in samples.items():
+        unavailable = sample.get("stats_unavailable", False)
+        # 外部共享计数可能早于引擎启动。坏槽及处理异常为本进程计数，从零起算。
+        current = (sample.get("dropped", 0), sample.get("bad_slots", 0), sample.get("error_count", 0))
+        previous = g.link_samples.get(channel, (current[0], 0, 0))
+        delta = tuple(a - b if a >= b else a for a, b in zip(current, previous))
+        if not unavailable:
+            g.link_samples[channel] = current
+            g.ipc_drop_samples[channel] = g.ipc_drop_samples.get(channel, 0) + delta[0]
+        if any(delta) or unavailable or not sample.get("cursor_valid", True):
+            if channel not in g.link_active:
+                if unavailable:
+                    reason = "统计读取失败"
+                elif not sample.get("cursor_valid", True):
+                    reason = "游标异常 W=%s R=%s" % (sample.get("write"), sample.get("read"))
+                else:
+                    reason = "拒写+%d 坏槽+%d 处理错误+%d" % delta
+                started[channel] = reason
+                _audit("link_anomaly", channel=channel, dropped_delta=delta[0], bad_slots_delta=delta[1],
+                       error_delta=delta[2], **sample)
+            g.link_active[channel] = now
+        elif (channel in g.link_active and now - g.link_active[channel] >= LINK_QUIET_SECONDS
+              and sample.get("depth", 0) < sample.get("capacity", 1) and channel not in stalled):
+            del g.link_active[channel]
+            _audit("link_recovered", channel=channel, **sample)
+            log("[链路] %s 已恢复" % channel)
+
+    bad_by_channel = {ch: st["bad_slots"] for ch, st in samples.items() if st.get("bad_slots")}
+    bad_slots = sum(bad_by_channel.values())
+    dropped = sum(st.get("dropped", 0) for st in samples.values())
+    err_count = samples["bus"]["error_count"]
+    if started:
+        message = "链路异常 " + ", ".join("%s %s" % item for item in started.items())
+        log("[链路] " + message)
+        _alert("WARNING", "link_anomaly", message,
+               channels=list(started), bad_slots=bad_slots, bad_slots_by_channel=bad_by_channel,
+               dropped=dropped, error_count=err_count)
+    return samples, stalled, bad_slots, dropped, err_count
+
+
+def _heartbeat(now):
+    """共享运行状态只列一次，每个启用标的独立展示持仓、敞口和资金。"""
+    samples, stalled, bad_slots, dropped, err_count = _sample_links(now)
+    if not CFG.get("heartbeat_enabled", True):
+        return
+    interval = float(CFG.get("heartbeat_interval", 30.0) or 0)
+    if interval <= 0:
+        return
+    if now - getattr(g, "_last_heartbeat", 0.0) < interval:
+        return
+    g._last_heartbeat = now
+    synced = "对账完成" if g.pos_synced else "接管中(禁交易)"
+    occupancy = {channel: (st["depth"], st["capacity"], st["high_water"],
+                           g.ipc_drop_samples.get(channel, 0))
+                 for channel, st in samples.items() if "capacity" in st}
+    g.ipc_drop_samples.clear()
     risk = []
     if g.state_failed:
         risk.append("状态失败")
@@ -5390,19 +5430,9 @@ def _heartbeat(now):
         if stalled:
             _alert("WARNING", "shm_reader_stalled", "共享内存读取停滞：" + ", ".join(stalled),
                    channels=stalled)
-    if anomaly:
-        risk.append("链路异常%d" % anomaly)
+    if g.link_active:
+        risk.append("链路异常 " + ", ".join(sorted(g.link_active)))
     risk_txt = "正常" if not risk else "/".join(risk)
-    # 链路异常计数增长即外呼（坏数据/丢包/handler 异常是静默失效的前兆）。
-    if anomaly and anomaly != getattr(g, "_last_anomaly", -1):
-        g._last_anomaly = anomaly
-        if bad_by_channel:
-            log("[链路] 已跳过坏槽：" + ", ".join("%s=%d" % item for item in bad_by_channel.items()))
-        _alert("WARNING", "link_anomaly",
-               "链路异常计数：坏槽 %d / 写满丢包 %d / handler异常 %d"
-               % (bad_slots, dropped, err_count),
-               bad_slots=bad_slots, bad_slots_by_channel=bad_by_channel,
-               dropped=dropped, error_count=err_count)
     n_active = sum(1 for o in g.orders.values()
                    if o.get("status") not in ORDER_TERMINAL)
     start = getattr(g, "start_ts", 0.0)
@@ -5431,7 +5461,7 @@ def _heartbeat(now):
               f"风控 {'注意' if risk else '正常'}  |  活跃订单 {n_active}")
     summary = [
         f"累计盈亏 {pnl:+,.2f} 元    期权剩余 {remaining:,.2f} / {base:,.2f} 元",
-        f"链路  坏槽 {bad_slots}  丢包 {dropped}  处理异常 {err_count}",
+        f"链路累计  坏槽 {bad_slots}  拒写 {dropped}  处理异常 {err_count}",
     ]
     if occupancy:
         summary[-1] += f"    引擎队列  交易 {g.bus.q.qsize()}  行情 {g.bus.market_q.qsize()}"
@@ -5671,6 +5701,8 @@ def _fresh_state():
         "ipc_recovery": None,
         "rpt_counters": {},
         "ipc_drop_samples": {},
+        "link_samples": {},
+        "link_active": {},
         "restarting_orders": False,
         "recovery_positions": False,
         "startup_reconciling": False,

@@ -2894,6 +2894,77 @@ class ShmRingBadSlotTests(unittest.TestCase):
         self.addCleanup(ring.close)
         return ring
 
+    def test_publish_and_consume_never_pack_into_live_header(self):
+        for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
+            ring = self._ring(capacity=1, protocol=module)
+            with self.subTest(module=module.__name__), patch.object(
+                    module.struct, "pack_into", wraps=struct.pack_into) as pack:
+                self.assertTrue(ring.push({"t": "TEST"}))
+                self.assertFalse(ring.push({"t": "FULL"}, timeout=0))
+                ring.heartbeat()
+                self.assertEqual(ring.pop_all(), [{"t": "TEST"}])
+                self.assertTrue(all(c.args[2] >= module.HDR_SIZE for c in pack.call_args_list))
+
+    def test_invalid_report_cursor_prevents_submit_reservation(self):
+        for adapter in (qmt_adapter_stk, qmt_adapter_opt):
+            with self.subTest(module=adapter.__name__), patch.object(adapter, "g", adapter.G()):
+                adapter._ensure_state()
+                ring = adapter.g.rpt = self._ring(protocol=adapter)
+                adapter._store64(ring._mm, adapter.OFF_R, 1)
+                self.assertFalse(adapter._reserve_submit_reply())
+                self.assertFalse(adapter.g.submit_reply_reserved)
+
+    def test_invalid_cursors_never_rewind_replay_or_overwrite(self):
+        for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
+            with self.subTest(module=module.__name__):
+                ring = self._ring(protocol=module)
+                for i in range(8):
+                    self.assertTrue(ring.push({"t": "OLD"}))
+                    ring.pop_all()
+                ring.push({"t": "NEXT"})
+                slots = ring._mm[module.HDR_SIZE:]
+                for w in (0, 7, 13):
+                    module._store64(ring._mm, module.OFF_W, w)
+                    self.assertFalse(ring.stats()["cursor_valid"])
+                    self.assertEqual(ring.pop_all(), [])
+                    self.assertFalse(ring.push({"t": "REJECT"}, timeout=0))
+                    self.assertEqual(ring.stats()["read"], 8)
+                    self.assertEqual(ring.stats()["write"], w)
+                    self.assertEqual(ring._mm[module.HDR_SIZE:], slots)
+                module._store64(ring._mm, module.OFF_W, 9)
+                self.assertEqual(ring.pop_all(), [{"t": "NEXT"}])
+                self.assertEqual(ring.pop_all(), [])
+                self.assertEqual(ring.stats()["dropped"], 3)
+
+    def test_transient_zero_and_reset_while_decoding(self):
+        for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
+            with self.subTest(module=module.__name__):
+                ring = self._ring(protocol=module)
+                ring.push({"t": "A"})
+                ring.push({"t": "B"})
+                ring.pop_all(limit=1)
+                load = module._load64
+                zeros = [0]
+
+                def transient_zero(mm, offset):
+                    if zeros and offset == module.OFF_W:
+                        return zeros.pop()
+                    return load(mm, offset)
+
+                with patch.object(module, "_load64", side_effect=transient_zero):
+                    self.assertEqual(ring.pop_all(), [{"t": "B"}])
+                ring.push({"t": "OLD"})
+
+                def reset(_):
+                    module._init_header(ring._mm, ring.slot_size, ring.capacity)
+                    return {"t": "OLD"}
+
+                with patch.object(module.json, "loads", side_effect=reset):
+                    self.assertEqual(ring.pop_all(), [])
+                self.assertEqual(ring.stats()["read"], 0)
+                self.assertTrue(ring.push({"t": "NEW"}))
+                self.assertEqual(ring.pop_all(), [{"t": "NEW"}])
+
     def test_submit_result_keeps_last_slot_even_when_report_arrives_during_passorder(self):
         for adapter, kind, code in ((qmt_adapter_stk, "ETF", "510500.SH"),
                                     (qmt_adapter_opt, "OPT", "10000001.SH")):
@@ -3851,6 +3922,50 @@ class MarketPipelineTests(TimedEngineTestCase):
     def submitted(self, profile):
         return [call.args[0] for call in profile.send.call_args_list if call.args[0]["t"] == "ORDER"]
 
+    def test_pressure_backoff_is_bounded_and_preserves_priority(self):
+        md = self.rings["md"]
+        with patch.object(market_adapter.time, "monotonic", return_value=10.0) as clock, \
+                patch.object(md, "push", return_value=False) as send:
+            for i, delay in enumerate((5, 10, 20, 40, 80, 100, 100), 1):
+                self.assertFalse(self.feed._try_publish(md, {"t": "QUOTE"}, reserve=16))
+                clock.return_value += (delay - 1) / 1000
+                self.assertFalse(self.feed._try_publish(md, {"t": "QUOTE"}, reserve=16))
+                self.assertEqual(send.call_count, i)
+                clock.return_value += 0.002
+            send.return_value = True
+            self.assertTrue(self.feed._try_publish(md, {"t": "QUOTE"}, reserve=16))
+            self.assertFalse(self.feed.write_retry)
+            send.return_value = False
+            self.assertFalse(self.feed._try_publish(md, {"t": "QUOTE"}, reserve=16))
+            send.return_value = True
+            self.assertTrue(self.feed._try_publish(md, {"t": "BAR"}))
+            self.feed._status()
+            self.assertEqual(self.rings["rpt"].messages[-1]["t"], "MARKET_READY")
+            self.assertFalse(self.feed._try_publish(md, {"t": "QUOTE"}, reserve=16))
+            clock.return_value += 0.006
+            self.assertTrue(self.feed._try_publish(md, {"t": "QUOTE"}, reserve=16))
+
+    def test_market_quote_and_replies_retry_without_marking_sent(self):
+        quote = SimpleNamespace(datetime="2026-12-07 10:29:05", last_price=0.12, volume_multiple=12345)
+        self.feed.replies.append({"t": "OPTLIST"})
+        with patch.object(market_adapter.time, "monotonic", return_value=10.0) as clock:
+            with patch.object(self.rings["md"], "push", return_value=False), \
+                    patch.object(self.rings["rpt"], "push", return_value=False):
+                self.feed._publish_quote(self.CONTRACT, quote, self.now)
+                self.feed._flush_replies()
+            self.assertNotIn(self.CONTRACT, self.feed.last_quotes)
+            quote.last_price = 0.14
+            self.feed._publish_quote(self.CONTRACT, quote, self.now)
+            self.feed._flush_replies()
+            self.assertFalse(self.rings["md"].messages)
+            self.assertTrue(self.feed.replies)
+            clock.return_value += 0.006
+            self.feed._publish_quote(self.CONTRACT, quote, self.now)
+            self.feed._flush_replies()
+            self.assertFalse(self.feed.replies)
+            self.assertEqual(self.rings["rpt"].messages, [{"t": "OPTLIST"}])
+            self.assertEqual([m["price"] for m in self.rings["md"].messages], [0.14])
+
     def test_full_market_ring_retains_history_in_front_of_completion_marker(self):
         self.consume_market_commands()
         with patch.object(self.rings["md"], "push", return_value=False):
@@ -3859,8 +3974,10 @@ class MarketPipelineTests(TimedEngineTestCase):
         self.assertEqual(pending[0]["t"], "HIST")
         self.assertEqual(pending[-1]["t"], "HIST_DONE")
         self.assertFalse(self.rings["md"].messages)
-        while self.feed.history is not None:
-            self.feed._history(self.now)
+        with patch.object(market_adapter.time, "monotonic", return_value=market_adapter.time.monotonic() + 1):
+            for _ in range((len(pending) + 31) // 32):
+                self.feed._history(self.now)
+        self.assertIsNone(self.feed.history)
         self.assertEqual(self.rings["md"].messages, [json.loads(json.dumps(m)) for m in pending])
         self.dispatch("md")
         self.assertEqual(self.g.hist_download_day, self.g.cur_day)
@@ -4726,20 +4843,65 @@ class LinkObservabilityTests(EngineTestCase):
                 self.g.last_quote_ts = {} if stamp is None else {"510500.SH": stamp}
                 self.assertEqual(engine._quote_stale("510500.SH", self.now), expected)
 
-    def test_heartbeat_alerts_only_when_anomaly_grows(self):
+    def test_handler_warning_is_once_per_episode_and_rearms_after_recovery(self):
         self.g.bus.error_count = 3
-        for previous, expect_alert in ((-1, True), (3, False)):
-            with self.subTest(previous=previous):
-                self.g._last_anomaly = previous
-                self.g._last_heartbeat = 0.0
-                with patch.object(engine, "_alert") as alert, patch.object(engine, "log"):
-                    engine._heartbeat(self.now)
-                if expect_alert:
-                    alert.assert_called_once()
-                    self.assertEqual(alert.call_args[0][1], "link_anomaly")
-                    self.assertEqual(self.g._last_anomaly, 3)
-                else:
-                    alert.assert_not_called()
+        with patch.object(engine, "_alert") as alert, patch.object(engine, "log"):
+            engine._heartbeat(self.now)
+            engine._heartbeat(self.now + 1)
+            alert.assert_called_once()
+            self.assertEqual(alert.call_args.args[1], "link_anomaly")
+            self.assertIn("bus", self.g.link_active)
+            engine._heartbeat(self.now + 11)
+            self.assertFalse(self.g.link_active)
+            self.g.bus.error_count += 1
+            engine._heartbeat(self.now + 12)
+            self.assertEqual(alert.call_count, 2)
+
+    def test_link_history_is_separate_from_active_risk_and_audit_excludes_ring_name(self):
+        gateway = engine.Gateway(self.g.bus, "mkt")
+        gateway.md = Mock()
+        gateway.rpt = Mock()
+        gateway.rpt.peer_alive.return_value = True
+        md = dict(name="secret", write=903, read=901, depth=2, capacity=512,
+                  high_water=512, dropped=149079, bad_slots=0)
+        gateway.md.stats.return_value = md
+        gateway.rpt.stats.return_value = dict(md, dropped=1)
+        self.g.gw = gateway
+        with patch.object(engine, "_audit") as audit, patch.object(engine, "_alert") as alert, \
+                patch.object(engine, "log") as log, patch.dict(engine.CFG, heartbeat_interval=1):
+            engine._heartbeat(self.now)
+            self.assertIn("拒写 149080", log.call_args.args[0])
+            self.assertNotIn("链路异常", log.call_args.args[0])
+            alert.assert_not_called()
+            md["dropped"] += 2
+            gateway.rpt.stats.return_value["dropped"] = 0
+            engine._heartbeat(self.now + 1)
+            self.assertIn("链路异常 mkt.md", log.call_args.args[0])
+            self.assertIn("拒写+2", log.call_args.args[0])
+            alert.assert_called_once()
+            event, = [c.kwargs for c in audit.call_args_list if c.args[0] == "link_anomaly"]
+            self.assertEqual(event["write"], 903)
+            self.assertEqual(event["read"], 901)
+            self.assertEqual(event["dropped_delta"], 2)
+            md.update(depth=512, write=1413)
+            engine._heartbeat(self.now + 12)
+            self.assertIn("mkt.md", self.g.link_active)
+            md.update(depth=0, read=1413)
+            engine._heartbeat(self.now + 13)
+            self.assertNotIn("链路异常", log.call_args.args[0])
+            recovered, = [c.kwargs for c in audit.call_args_list if c.args[0] == "link_recovered"]
+            self.assertEqual(recovered["channel"], "mkt.md")
+            self.assertNotIn("secret", str(audit.call_args_list))
+
+    def test_invalid_cursor_raises_warning_even_without_heartbeat_display(self):
+        gateway = engine.Gateway(self.g.bus, "stk")
+        gateway.rpt = Mock()
+        gateway.rpt.stats.return_value = dict(write=0, read=30, cursor_valid=False)
+        self.g.gw = gateway
+        with patch.dict(engine.CFG, heartbeat_enabled=False), patch.object(engine, "_audit") as audit:
+            engine._heartbeat(self.now)
+            self.assertIn("stk.rpt", self.g.link_active)
+            self.assertEqual(audit.call_args.kwargs["read"], 30)
 
     def test_heartbeat_identifies_bad_slots_and_stalled_reader_by_channel(self):
         gateway = engine.Gateway(self.g.bus, "stk")

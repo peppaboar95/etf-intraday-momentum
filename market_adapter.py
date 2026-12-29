@@ -293,9 +293,24 @@ class MarketAdapter:
         self.greek_offset = 0
         self.last_status = float("-inf")
         self.running = True
+        self.write_retry = {}
+
+    def _try_publish(self, ring, msg, reserve=0):
+        # 按通道和预留槽分开退避。盘口拥塞不能阻塞定稿 K 线、心跳或命令处理。
+        key = (ring, reserve)
+        now = time.monotonic()
+        due, delay = self.write_retry.get(key, (0, 0))
+        if now < due:
+            return False
+        if ring.push(msg, timeout=0, reserve=reserve):
+            self.write_retry.pop(key, None)
+            return True
+        delay = min(0.1, delay * 2) if delay else 0.005
+        self.write_retry[key] = (now + delay, delay)
+        return False
 
     def _status(self):
-        if self.rpt.push({"t": "MARKET_READY", "session": self.session}, timeout=0):
+        if self._try_publish(self.rpt, {"t": "MARKET_READY", "session": self.session}):
             self.last_status = time.monotonic()
 
     def _health(self, component, state, reason="", code="", **metrics):
@@ -306,15 +321,15 @@ class MarketAdapter:
 
     def _flush_replies(self):
         for key in tuple(self.health_pending)[:32]:
-            if not self.rpt.push(self.health_pending[key], timeout=0):
+            if not self._try_publish(self.rpt, self.health_pending[key]):
                 return
             del self.health_pending[key]
         for _ in range(min(32, len(self.replies))):
-            if not self.rpt.push(self.replies[0], timeout=0):
+            if not self._try_publish(self.rpt, self.replies[0]):
                 break
             self.replies.popleft()
         for _ in range(min(32, len(self.greek_metrics))):
-            if not self.rpt.push(self.greek_metrics[0], timeout=0, reserve=4):
+            if not self._try_publish(self.rpt, self.greek_metrics[0], reserve=4):
                 break
             self.greek_metrics.popleft()
 
@@ -486,7 +501,7 @@ class MarketAdapter:
             if now - min(sources) > self.quote_max_age:
                 del self.pending_greeks[code]
                 continue
-            if max(sources) <= now and self.md.push(msg, timeout=0):
+            if max(sources) <= now and self._try_publish(self.md, msg):
                 self.greeks_sources[code] = (*sources, msg["option_px"], msg["underlying_px"])
                 self._greek_health(code, "delta_invalid" if msg["delta"] is None else "")
                 del self.pending_greeks[code]
@@ -717,7 +732,7 @@ class MarketAdapter:
                         self._history_batch, base, ranges, snapshots, now, days)
                     return
         for _ in range(min(32, len(self.history_packets))):
-            if not self.md.push(self.history_packets[0], timeout=0):
+            if not self._try_publish(self.md, self.history_packets[0]):
                 return
             self.history_packets.popleft()
         if not self.history_packets:
@@ -760,7 +775,7 @@ class MarketAdapter:
                 msg["received"] = now
                 finished.append((not historical, key, row[0], msg))
         for _, key, label, msg in sorted(finished, key=lambda event: event[:3]):
-            if not self.md.push(dict(msg, session=self.session), timeout=0):
+            if not self._try_publish(self.md, dict(msg, session=self.session)):
                 # 同一通道按序送达，历史末根未入环时推迟后续实时 bar。
                 return
             self.last_bars[key] = label
@@ -770,7 +785,7 @@ class MarketAdapter:
             for (code, period), row in forming:
                 msg = {"t": "BAR_UPDATE", "code": code, "period": period, "row": row,
                        "session": self.session, "received": now}
-                if self.md.push(msg, timeout=0, reserve=16):
+                if self._try_publish(self.md, msg, reserve=16):
                     self.last_forming[code, period] = row
 
     def close(self):
@@ -798,7 +813,9 @@ class MarketAdapter:
         fields = tuple(msg[k] for k in ("price", *BOOK_FIELDS)) if "price" in msg else previous[2:]
         state = (msg.get("source_at", previous[0]), multiple, *fields)
         if state != previous:
-            if not self.md.push(dict(msg, session=self.session), timeout=0, reserve=16):
+            if not self._try_publish(self.md, dict(msg, session=self.session), reserve=16):
+                if "source_at" in msg:
+                    self.pending_quotes[code] = msg
                 return
             self.last_quotes[code] = state
         if pending and pending["source_at"] <= now:
@@ -808,6 +825,7 @@ class MarketAdapter:
                 self.pending_quotes[code] = latest
 
     def _abort_requests(self, stage, error_type):
+        self.write_retry.clear()  # 退出前最后一次冲刷不受常规退避限制。
         self._health("loop", "fatal", error_type, stage=stage)
         if self.rpt.push(self.health_pending["loop", ""], timeout=0):
             del self.health_pending["loop", ""]
