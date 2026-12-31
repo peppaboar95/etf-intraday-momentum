@@ -2888,9 +2888,7 @@ class ShmRingBadSlotTests(unittest.TestCase):
         ring._size = protocol.HDR_SIZE + slot_size * capacity
         ring._mm = mmap.mmap(-1, ring._size)
         ring._bad_slots = 0
-        struct.pack_into(protocol._HDR_FMT, ring._mm, 0, protocol.MAGIC,
-                         protocol.PROTO_VERSION, slot_size, capacity,
-                         0, 0, 0, 0, 0)
+        protocol._init_header(ring._mm, slot_size, capacity)
         self.addCleanup(ring.close)
         return ring
 
@@ -2910,7 +2908,8 @@ class ShmRingBadSlotTests(unittest.TestCase):
             with self.subTest(module=adapter.__name__), patch.object(adapter, "g", adapter.G()):
                 adapter._ensure_state()
                 ring = adapter.g.rpt = self._ring(protocol=adapter)
-                adapter._store64(ring._mm, adapter.OFF_R, 1)
+                adapter._publish_cursor(ring._mm, adapter.OFF_R, adapter.OFF_R_GEN, 1,
+                                        ring.stats()["generation"])
                 self.assertFalse(adapter._reserve_submit_reply())
                 self.assertFalse(adapter.g.submit_reply_reserved)
 
@@ -2935,6 +2934,101 @@ class ShmRingBadSlotTests(unittest.TestCase):
                 self.assertEqual(ring.pop_all(), [{"t": "NEXT"}])
                 self.assertEqual(ring.pop_all(), [])
                 self.assertEqual(ring.stats()["dropped"], 3)
+
+    def test_restart_reusing_cursor_pair_discards_old_and_delivers_new_once(self):
+        for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
+            for at_store in (False, True):
+                with self.subTest(module=module.__name__, at_store=at_store):
+                    with patch.object(module, "_now_ms", return_value=123):
+                        ring = self._ring(protocol=module)
+                    generation = ring.stats()["generation"]
+                    self.assertTrue(ring.push({"t": "OLD"}))
+                    loads, store = module.json.loads, module._store64
+
+                    def restart():
+                        module._init_header(ring._mm, ring.slot_size, ring.capacity)
+                        self.assertTrue(ring.push({"t": "NEW"}))
+                        self.assertEqual((ring.stats()["read"], ring.stats()["write"]), (0, 1))
+
+                    def decode(raw):
+                        msg = loads(raw)
+                        restart()
+                        return msg
+
+                    def commit(mm, offset, value):
+                        if offset == module.OFF_R and value == 1:
+                            restart()
+                        store(mm, offset, value)
+
+                    hook = (patch.object(module, "_store64", side_effect=commit) if at_store
+                            else patch.object(module.json, "loads", side_effect=decode))
+                    with hook, patch.object(module, "_now_ms", return_value=123):
+                        self.assertEqual(ring.pop_all(), [])
+                    self.assertGreater(ring.stats()["generation"], generation)
+                    self.assertEqual(ring.stats()["read"], 0)
+                    self.assertEqual(ring.pop_all(), [{"t": "NEW"}])
+                    self.assertEqual(ring.pop_all(), [])
+
+    def test_consumer_restart_during_write_does_not_publish_old_command(self):
+        for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
+            with self.subTest(module=module.__name__):
+                ring = self._ring(protocol=module)
+                store = module._store64
+
+                def commit(mm, offset, value):
+                    if offset == module.OFF_W and value == 1:
+                        module._init_header(mm, ring.slot_size, ring.capacity)
+                    store(mm, offset, value)
+
+                with patch.object(module, "_store64", side_effect=commit):
+                    self.assertFalse(ring.push({"t": "OLD"}, timeout=0))
+                self.assertEqual(ring.pop_all(), [])
+                self.assertEqual(ring.stats()["dropped"], 0)
+                self.assertTrue(ring.push({"t": "NEW"}))
+                self.assertEqual(ring.pop_all(), [{"t": "NEW"}])
+
+    def test_writer_waiting_for_space_does_not_retry_across_restart(self):
+        for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
+            with self.subTest(module=module.__name__):
+                ring = self._ring(capacity=1, protocol=module)
+                self.assertTrue(ring.push({"t": "FULL"}))
+                with patch.object(module.time, "sleep", side_effect=lambda _:
+                                  module._init_header(ring._mm, ring.slot_size, ring.capacity)):
+                    self.assertFalse(ring.push({"t": "OLD"}))
+                self.assertEqual(ring.stats()["dropped"], 0)
+                self.assertEqual(ring.pop_all(), [])
+
+    @unittest.skipUnless(os.name == "nt", "Windows 命名共享内存")
+    def test_restarted_writer_in_another_process_reuses_cursors(self):
+        tag = "idxmom-ipc-test-" + engine.uuid.uuid4().hex
+        writer = textwrap.dedent("""
+            import sys
+            from qmt_adapter_stk import ShmRing
+            ring = ShmRing(sys.argv[1], 64, 4, create=True, wait=1)
+            if not ring.push({"t": sys.argv[2]}, timeout=0):
+                raise RuntimeError("push failed")
+            ring.close()
+        """)
+
+        def publish(kind):
+            subprocess.run([sys.executable, "-B", "-c", writer, tag, kind], check=True,
+                           timeout=15, cwd=Path(__file__).resolve().parents[1])
+
+        with mmap.mmap(-1, shm_protocol.HDR_SIZE + 64 * 4, tagname=tag):
+            publish("OLD")
+            reader = shm_protocol.ShmRing(tag, 64, 4, create=False, wait=1)
+            self.addCleanup(reader.close)
+            loads = json.loads
+
+            def restart(raw):
+                msg = loads(raw)
+                publish("NEW")
+                return msg
+
+            with patch.object(json, "loads", side_effect=restart):
+                self.assertEqual(reader.pop_all(), [])
+            self.assertEqual(reader.pop_all(), [{"t": "NEW"}])
+            self.assertEqual(reader.pop_all(), [])
 
     def test_transient_zero_and_reset_while_decoding(self):
         for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
@@ -3090,10 +3184,11 @@ class ShmRingBadSlotTests(unittest.TestCase):
     def test_old_protocol_rings_are_rejected(self):
         tag = "idxmom-ipc-test-" + engine.uuid.uuid4().hex
         for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
-            size = module.HDR_SIZE + 64 * 4
-            for version in (7, 8):
+            legacy_header = "<8sIIIIQQQQ"
+            size = struct.calcsize(legacy_header) + 64 * 4
+            for version in (7, 8, 9):
                 with self.subTest(module=module.__name__, version=version), mmap.mmap(-1, size, tagname=tag) as mm:
-                    struct.pack_into(module._HDR_FMT, mm, 0, module.MAGIC, version, 64, 4, 0, 0, 0, 0, 0)
+                    struct.pack_into(legacy_header, mm, 0, module.MAGIC, version, 64, 4, 0, 0, 0, 0, 0)
                     with self.assertRaisesRegex(RuntimeError, "协议版本不匹配"):
                         module.ShmRing(tag, 64, 4, create=False, wait=0)
 
@@ -3102,8 +3197,8 @@ class ShmRingBadSlotTests(unittest.TestCase):
         mm = ring._mm
         slot = ring.slot_size
         # 坏槽 1：长度 0（n <= 0）
+        self.assertTrue(ring.push({"t": "BAD"}))
         struct.pack_into("<I", mm, shm_protocol.HDR_SIZE, 0)
-        struct.pack_into("<Q", mm, shm_protocol.OFF_W, 1)
         self.assertEqual(ring.pop_all(), [])
         self.assertEqual(ring._bad_slots, 1)
         self.assertEqual(struct.unpack_from("<Q", mm, shm_protocol.OFF_R)[0], 1)

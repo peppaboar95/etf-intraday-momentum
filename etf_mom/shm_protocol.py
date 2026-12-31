@@ -29,7 +29,7 @@ import struct
 
 from etf_mom.project_config import merge_settings, read_config
 
-PROTO_VERSION = 9
+PROTO_VERSION = 10
 MAGIC = b"QMTSHM02"
 
 # ============================================================
@@ -46,13 +46,17 @@ if any(not (c.isascii() and (c.isalnum() or c in "_-")) for c in TAG_SECRET):
 _TAG_SUFFIX = ("_" + TAG_SECRET) if TAG_SECRET else ""
 
 # magic(8s) version(I) slot(I) cap(I) high_water(I) w(q) r(q) drop(q) hb(q)
-_HDR_FMT = "<8sIIIIQQQQ"
-HDR_SIZE = struct.calcsize(_HDR_FMT)      # 56
+# v10 在原头部后追加通道代际、写游标代际、读游标代际，均为对齐的 uint64。
+_HDR_FMT = "<8sIIIIQQQQQQQ"
+HDR_SIZE = struct.calcsize(_HDR_FMT)      # 80
 OFF_HIGH = 20
 OFF_W = 24
 OFF_R = 32
 OFF_DROP = 40
 OFF_HB = 48
+OFF_GENERATION = 56
+OFF_W_GEN = 64
+OFF_R_GEN = 72
 
 # ------------------------------------------------------------------
 # 双账户：ETF 在股票账户、期权在期权账户，是两个独立资金账号，
@@ -126,14 +130,35 @@ def _store64(mm, offset, value):
 
 
 def _init_header(mm, slot_size, capacity):
-    # 创建者负责同时重置两个游标，完整初始化后才发布就绪标记。
+    # 仅创建者换代。相同毫秒内连续重建也不能复用上一代的标识。
     _store64(mm, 0, 0)
+    _store64(mm, OFF_GENERATION, _load64(mm, OFF_GENERATION) + 1)
+    _store64(mm, OFF_W_GEN, 0)
+    _store64(mm, OFF_R_GEN, 0)
     _store64(mm, OFF_W, 0)
     _store64(mm, OFF_R, 0)
     _store64(mm, OFF_DROP, 0)
     _store64(mm, OFF_HB, _now_ms())
     struct.pack_into("<IIII", mm, 8, PROTO_VERSION, slot_size, capacity, 0)
     _store64(mm, 0, int.from_bytes(MAGIC, "little"))
+
+
+def _same_generation(mm, generation):
+    return mm[:8] == MAGIC and _load64(mm, OFF_GENERATION) == generation
+
+
+def _cursor(mm, offset, tag, generation):
+    # 新一代的游标从零开始。先验证标签，再读取该单写者发布的值。
+    return _load64(mm, offset) if _load64(mm, tag) == generation else 0
+
+
+def _publish_cursor(mm, offset, tag, value, generation):
+    # 仅对应的单写者能发布该游标。每代首次先写值，后写标签，读者反序取样。
+    # 即使重建恰好发生在检查与写值之间，迟到的旧标签也不会在新一代生效。
+    _store64(mm, offset, value)
+    if _load64(mm, tag) != generation:
+        _store64(mm, tag, generation)
+    return _same_generation(mm, generation)
 
 
 class ShmRing(object):
@@ -206,42 +231,48 @@ class ShmRing(object):
         mm = self._mm
         # 跨进程采样可能跨越一次重建或一次整环读写，异常时重新取样。
         for _ in range(3):
-            r = _load64(mm, OFF_R)
-            w = _load64(mm, OFF_W)
-            if 0 <= w - r <= self.capacity and mm[:8] == MAGIC:
-                return w, r, True
-        return w, r, False
+            generation = _load64(mm, OFF_GENERATION)
+            r = _cursor(mm, OFF_R, OFF_R_GEN, generation)
+            w = _cursor(mm, OFF_W, OFF_W_GEN, generation)
+            if generation and 0 <= w - r <= self.capacity and _same_generation(mm, generation):
+                return w, r, generation
+        return w, r, None
 
     # ---------------- 写 ----------------
     def push(self, obj, timeout=1.0, reserve=0):
+        mm = self._mm
+        generation = _load64(mm, OFF_GENERATION)
         payload = json.dumps(obj, ensure_ascii=False,
                              separators=(",", ":")).encode("utf-8")
         if len(payload) > self.slot_size - 4:
             raise ValueError("消息 %d 字节超出槽位上限 %d"
                              % (len(payload), self.slot_size - 4))
-        mm = self._mm
         deadline = time.monotonic() + timeout
         while True:
-            w, r, valid = self._cursors()
-            if valid and w - r < self.capacity - reserve:
+            w, r, current = self._cursors()
+            if current is not None and current != generation:
+                return False
+            if current is not None and w - r < self.capacity - reserve:
                 pos = HDR_SIZE + (w % self.capacity) * self.slot_size
                 struct.pack_into("<I", mm, pos, len(payload))
                 mm[pos + 4:pos + 4 + len(payload)] = payload
-                if _load64(mm, OFF_W) != w or mm[:8] != MAGIC:
+                if not _same_generation(mm, generation):
+                    return False
+                if _cursor(mm, OFF_W, OFF_W_GEN, generation) != w:
                     break
                 depth = w - r + 1
                 high = memoryview(mm)[OFF_HIGH:OFF_HIGH + 4].cast("I")
                 if depth > high[0]:
                     high[0] = depth
-                _store64(mm, OFF_W, w + 1)
-                return True
+                return _publish_cursor(mm, OFF_W, OFF_W_GEN, w + 1, generation)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
             time.sleep(min(0.001, remaining))
             if time.monotonic() >= deadline:
                 break
-        self.note_failed_write()
+        if _same_generation(mm, generation):
+            self.note_failed_write()
         return False
 
     def note_failed_write(self):
@@ -250,10 +281,11 @@ class ShmRing(object):
     # ---------------- 读 ----------------
     def pop_all(self, limit=None):
         mm = self._mm
-        w, r, valid = self._cursors()
-        if not valid or w == r:
+        w, r, generation = self._cursors()
+        if generation is None or w == r:
             return []
         start = r
+        bad_slots = 0
         out = []
         end = w if limit is None else min(w, r + limit)
         while r < end:
@@ -261,24 +293,26 @@ class ShmRing(object):
             n = struct.unpack_from("<I", mm, pos)[0]
             r += 1
             if n <= 0 or n > self.slot_size - 4:
-                self._bad_slots += 1
+                bad_slots += 1
                 continue
             raw = bytes(mm[pos + 4:pos + 4 + n])
             try:
                 msg = json.loads(raw.decode("utf-8"))
             except Exception:
-                self._bad_slots += 1
+                bad_slots += 1
                 continue
             kind = msg.get("t") if isinstance(msg, dict) else None
             if not isinstance(kind, str) or not kind.strip():
-                self._bad_slots += 1
+                bad_slots += 1
                 continue
             out.append(msg)
         # 对端重建时废弃旧批次。读者绝不根据一次异常采样回退读游标。
-        current, read, valid = self._cursors()
-        if not valid or read != start or current < w:
+        current, read, latest = self._cursors()
+        if latest != generation or read != start or current < w:
             return []
-        _store64(mm, OFF_R, r)
+        if not _publish_cursor(mm, OFF_R, OFF_R_GEN, r, generation):
+            return []
+        self._bad_slots += bad_slots
         return out
 
     def heartbeat(self):
@@ -290,13 +324,14 @@ class ShmRing(object):
 
     def stats(self):
         mm = self._mm
-        write, read, valid = self._cursors()
+        write, read, generation = self._cursors()
         return {
-            "cursor_valid": valid,
+            "generation": generation,
+            "cursor_valid": generation is not None,
             "name": self.name,
             "write": write,
             "read": read,
-            "depth": write - read if valid else 0,
+            "depth": write - read if generation is not None else 0,
             "high_water": struct.unpack_from("<I", mm, OFF_HIGH)[0],
             "capacity": self.capacity,
             "dropped": _load64(mm, OFF_DROP),
@@ -350,7 +385,7 @@ class ShmRing(object):
 #   {"t":"HIST_DONE", "request_id":"..."}
 # mkt.rpt: MARKET_READY、MARKET_HEALTH 和 OPTLIST 分片，均附行情 session。
 # stk.rpt / opt.rpt: QMT -> 引擎
-#   {"t":"READY", "profile":"stk", "ver":9}
+#   {"t":"READY", "profile":"stk", "ver":10}
 #   {"t":"ORDER_ACK", "oid":"..."}
 #     ACK 表示 passorder 正常返回，券商状态由 ORDER_ST / DEAL 确认。
 #   {"t":"ORDER_ERR", "oid":"...", "msg":"...", "not_sent":true}
