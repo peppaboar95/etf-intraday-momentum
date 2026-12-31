@@ -29,7 +29,7 @@ import struct
 
 from etf_mom.project_config import merge_settings, read_config
 
-PROTO_VERSION = 10
+PROTO_VERSION = 11
 MAGIC = b"QMTSHM02"
 
 # ============================================================
@@ -47,8 +47,8 @@ _TAG_SUFFIX = ("_" + TAG_SECRET) if TAG_SECRET else ""
 
 # magic(8s) version(I) slot(I) cap(I) high_water(I) w(q) r(q) drop(q) hb(q)
 # v10 在原头部后追加通道代际、写游标代际、读游标代际，均为对齐的 uint64。
-_HDR_FMT = "<8sIIIIQQQQQQQ"
-HDR_SIZE = struct.calcsize(_HDR_FMT)      # 80
+_HDR_FMT = "<8sIIIIQQQQQQQQ"
+HDR_SIZE = struct.calcsize(_HDR_FMT)      # 88
 OFF_HIGH = 20
 OFF_W = 24
 OFF_R = 32
@@ -57,6 +57,7 @@ OFF_HB = 48
 OFF_GENERATION = 56
 OFF_W_GEN = 64
 OFF_R_GEN = 72
+OFF_PERMIT = 80  # v11 命令通道的可撤销授权，零表示禁止报单
 
 # ------------------------------------------------------------------
 # 双账户：ETF 在股票账户、期权在期权账户，是两个独立资金账号，
@@ -133,6 +134,7 @@ def _init_header(mm, slot_size, capacity):
     # 仅创建者换代。相同毫秒内连续重建也不能复用上一代的标识。
     _store64(mm, 0, 0)
     _store64(mm, OFF_GENERATION, _load64(mm, OFF_GENERATION) + 1)
+    _store64(mm, OFF_PERMIT, 0)
     _store64(mm, OFF_W_GEN, 0)
     _store64(mm, OFF_R_GEN, 0)
     _store64(mm, OFF_W, 0)
@@ -315,6 +317,12 @@ class ShmRing(object):
         self._bad_slots += bad_slots
         return out
 
+    def permit(self):
+        return _load64(self._mm, OFF_PERMIT)
+
+    def set_permit(self, value):
+        _store64(self._mm, OFF_PERMIT, value)
+
     def heartbeat(self):
         _store64(self._mm, OFF_HB, _now_ms())
 
@@ -385,7 +393,9 @@ class ShmRing(object):
 #   {"t":"HIST_DONE", "request_id":"..."}
 # mkt.rpt: MARKET_READY、MARKET_HEALTH 和 OPTLIST 分片，均附行情 session。
 # stk.rpt / opt.rpt: QMT -> 引擎
-#   {"t":"READY", "profile":"stk", "ver":10}
+#   {"t":"READY", "profile":"stk", "ver":11}
+#   ACCOUNT_STATUS 携带账户校验值、状态、来源、采样时间、回调时间和登录代次。
+#   ORDER 必须携带 permit、epoch 和 permit_until，CANCEL / QUERY 不需要授权。
 #   {"t":"ORDER_ACK", "oid":"..."}
 #     ACK 表示 passorder 正常返回，券商状态由 ORDER_ST / DEAL 确认。
 #   {"t":"ORDER_ERR", "oid":"...", "msg":"...", "not_sent":true}

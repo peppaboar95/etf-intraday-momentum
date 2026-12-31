@@ -82,8 +82,8 @@ _TAG_SUFFIX = ("_" + TAG_SECRET) if TAG_SECRET else ""
 
 # magic(8s) version(I) slot(I) cap(I) high_water(I) w(q) r(q) drop(q) hb(q)
 # v10 在原头部后追加通道代际、写游标代际、读游标代际，均为对齐的 uint64。
-_HDR_FMT = "<8sIIIIQQQQQQQ"
-HDR_SIZE = struct.calcsize(_HDR_FMT)      # 80
+_HDR_FMT = "<8sIIIIQQQQQQQQ"
+HDR_SIZE = struct.calcsize(_HDR_FMT)      # 88
 OFF_HIGH = 20
 OFF_W = 24
 OFF_R = 32
@@ -92,6 +92,7 @@ OFF_HB = 48
 OFF_GENERATION = 56
 OFF_W_GEN = 64
 OFF_R_GEN = 72
+OFF_PERMIT = 80  # v11 命令通道的可撤销授权，零表示禁止报单
 
 def _sanitize_strategy(sid):
     """把 strategy_id 清理成可安全用作命名共享内存 tagname 的片段。"""
@@ -138,6 +139,7 @@ def _init_header(mm, slot_size, capacity):
     # 仅创建者换代。相同毫秒内连续重建也不能复用上一代的标识。
     _store64(mm, 0, 0)
     _store64(mm, OFF_GENERATION, _load64(mm, OFF_GENERATION) + 1)
+    _store64(mm, OFF_PERMIT, 0)
     _store64(mm, OFF_W_GEN, 0)
     _store64(mm, OFF_R_GEN, 0)
     _store64(mm, OFF_W, 0)
@@ -318,6 +320,12 @@ class ShmRing(object):
         self._bad_slots += bad_slots
         return out
 
+    def permit(self):
+        return _load64(self._mm, OFF_PERMIT)
+
+    def set_permit(self, value):
+        _store64(self._mm, OFF_PERMIT, value)
+
     def heartbeat(self):
         _store64(self._mm, OFF_HB, _now_ms())
 
@@ -390,6 +398,11 @@ def _ensure_state():
     g.urgent_q = queue.Queue(maxsize=32)
     g.order_q = queue.Queue(maxsize=128)
     g.query_q = queue.Queue(maxsize=128)
+    g.login_state = "unknown"
+    g.login_reason = ""
+    g.login_epoch = int(time.time() * 1000000)
+    g.login_report_at = 0.0
+    g.login_callback_at = None
     g.trade_ready = False
     g.last_acct_push = 0.0
     g.last_hb = 0.0
@@ -579,12 +592,18 @@ def _submit(C, m):
             _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
                        "msg": "适配器已停止或委托已超过提交期限"}, submit_reply=True)
             return
+        if not _authorized(m):
+            _push_rpt({"t": "ORDER_ERR", "oid": oid, "not_sent": True,
+                       "msg": "账户未确认在线或授权已失效", "reason_code": "account_guard"},
+                      submit_reply=True)
+            return
         try:
             # run_time 回调中 is_last_bar() 可能为 False，quickTrade=1 会跳过提交。
             # 按 QMT 的 quickTrade 定义使用 2，调用时直接触发下单。
             passorder(op, CFG["order_type"], g.account, code, pr_type,
                       px, qty, QMT_STRATEGY_NAME, 2, oid, C)
         except Exception as exc:
+            _check_login_error(exc)
             reason, msg = _order_error_category(exc)
             msg = "订单调用结果未确认，" + msg
             _push_rpt({"t": "ORDER_ERR", "oid": oid, "msg": msg,
@@ -632,19 +651,109 @@ def _drain_query_queue(C, inbox):
             _push_account(C)
 
 
+# 只信任当前绑定账户的近期主动回调。轮询和本机时间都不能刷新回调寿命。
+_LOGIN_OK = ("登录成功", "已登录", "正常")
+_LOGIN_DOWN = ("未登录", "登录失败", "连接断开", "已断开", "断开", "离线", "准备登录", "登录中")
+
+
+def _account_key():
+    value = "%s|%s|%s" % (CFG["profile"], str(g.account).strip(), TAG_SECRET)
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _login_state(row):
+    account = str(getattr(row, "m_strAccountID", "")).strip()
+    if not account or account != str(g.account).strip():
+        return "unknown", "账户身份不符"
+    status = str(getattr(row, "m_strStatus", "")).strip()
+    if status in _LOGIN_DOWN or getattr(row, "m_Enable", None) in (False, 0, "0"):
+        return "offline", "账户未登录"
+    if status not in _LOGIN_OK:
+        return "unknown", "登录状态未识别"
+    day = str(getattr(row, "m_strTradingDate", "") or "").replace("-", "")
+    if day and day != time.strftime("%Y%m%d"):
+        return "unknown", "交易日不符"
+    return "online", "登录状态有效"
+
+
+def _report_login(state, reason, source, force=False):
+    now = time.time()
+    if state != g.login_state:
+        g.login_epoch += 1
+    if state != "online":
+        g.login_callback_at = None
+    changed = (state, reason) != (g.login_state, g.login_reason)
+    g.login_state, g.login_reason = state, reason
+    if changed:
+        log("[账户] %s  %s  来源=%s" % (state, reason, source))
+    if changed or force or now - g.login_report_at >= 1:
+        report = {"t": "ACCOUNT_STATUS", "profile": CFG["profile"], "key": _account_key(),
+                  "state": state, "reason": reason, "source": source, "source_at": now,
+                  "callback_at": g.login_callback_at, "epoch": g.login_epoch}
+        if _push_rpt(report):
+            g.login_report_at = now
+    return state == "online"
+
+
+def account_callback(ContextInfo, accountInfo):
+    if not getattr(g, "_ready", False) or g.stop_flag.is_set():
+        return
+    state, reason = _login_state(accountInfo)
+    if state == "online":
+        # 正向回调还须由下一次主动查询验证。负向回调立即撤销本账户授权。
+        now = time.time()
+        if g.login_callback_at is not None and not 0 <= now - g.login_callback_at <= 10:
+            _report_login("unknown", "账户回调已中断", "callback")
+        g.login_callback_at = now
+        return
+    _report_login(state, reason, "callback")
+
+
+def _probe_login(force=False):
+    try:
+        rows = get_trade_detail_data(g.account, g.account_type, "account")
+        if not rows or len(rows) != 1:
+            raise ValueError("账户快照缺失")
+        state, reason = _login_state(rows[0])
+    except Exception:
+        return _report_login("unknown", "账户查询失败", "query", force)
+    if state == "online" and (g.login_callback_at is None
+                              or not 0 <= time.time() - g.login_callback_at <= 10):
+        state, reason = "unknown", "等待有效账户回调"
+    return _report_login(state, reason, "query", force)
+
+
+def _authorized(m):
+    if not _probe_login():
+        return False
+    token = m.get("permit")
+    return (not g.stop_flag.is_set() and g.login_state == "online"
+            and type(token) is int and token > 0 and m.get("epoch") == g.login_epoch
+            and type(m.get("permit_until")) in (int, float)
+            and time.time() < min(m["permit_until"], float(m["expires_at"]))
+            and token == g.cmd.permit())
+
+
 def _push_account(C):
     try:
         acc = get_trade_detail_data(g.account, g.account_type, "account")
-        if not acc:
+        if not acc or len(acc) != 1:
+            _report_login("unknown", "资金快照缺失", "account")
             return
         a = acc[0]
+        state, reason = _login_state(a)
+        if state != "online":
+            _report_login(state, reason, "account")
+            return
+        if g.login_state != "online":
+            return
         _push_rpt({"t": "ACCOUNT",
                    "source_at": time.time(),
-                   "balance": float(getattr(a, "m_dBalance", 0.0)),
+                   "balance": float(a.m_dBalance),
                    "available": float(a.m_dAvailable),
                    "market_value": float(getattr(a, "m_dInstrumentValue", 0.0))})
     except Exception:
-        log("[错误] 账户查询失败或资金字段不完整")
+        _report_login("unknown", "账户查询失败或资金字段不完整", "account")
 
 
 #__IF_OPT__
@@ -737,6 +846,11 @@ def _own_account(row):
     return str(account) == str(g.account)
 
 
+def _check_login_error(error):
+    if any(word in str(error) for word in ("未登录", "登录失败", "连接断开", "未登陆", "账号掉线")):
+        _report_login("offline", "下单提示账户掉线", "order_error")
+
+
 def _order_error_category(error):
     # 原始文本可能包含账号、资金余额或路径，只输出固定分类。
     value = str(error).lower()
@@ -759,7 +873,10 @@ def _order_report(oid, row, source):
               "filled": int(filled) if filled is not None else None, "source": source,
               "legacy_tag": not oid.startswith("J")}
     if report["status"] == 57:
-        report["reason_code"] = _order_error_category(getattr(row, "m_strCancelInfo", ""))[0]
+        error = getattr(row, "m_strCancelInfo", "")
+        if source == "callback":
+            _check_login_error(error)
+        report["reason_code"] = _order_error_category(error)[0]
     return report
 
 
@@ -786,7 +903,7 @@ def _push_open_orders(request_id):
 
 def _push_eod_trades(request_id):
     """独立只读快照，不能把收盘查询结果重新投递给成交处理器。"""
-    if not isinstance(request_id, str) or not request_id.startswith("eod-"):
+    if not isinstance(request_id, str) or not request_id.startswith(("eod-", "login-")):
         return
     try:
         items = []
@@ -1029,6 +1146,7 @@ def orderError_callback(ContextInfo, orderArgs, errMsg):
                 or not isinstance(code, str) or not re.fullmatch(pattern, code)):
             log("[异常] 下单异常无法确认账户、策略、备注或合约，忽略回调")
             return
+        _check_login_error(errMsg)
         reason, msg = _order_error_category(errMsg)
         _push_rpt({"t": "ORDER_ERR", "source": "order_error_callback", "oid": oid,
                    "code": code, "reason_code": reason, "msg": msg})
@@ -1164,6 +1282,7 @@ def trade_tick(C):
         if g.trade_ready:
             log("[就绪] 交易定时器已启动  profile=%s" % CFG["profile"])
 
+    _probe_login(force=True)
     _drain_query_queue(C, g.urgent_q)
     _drain_orders(C)
     _drain_queries(C)

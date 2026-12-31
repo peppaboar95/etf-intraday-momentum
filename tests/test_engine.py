@@ -885,7 +885,8 @@ class OrderRecoveryTests(TimedEngineTestCase):
             adapter.g.rpt = Mock()
             adapter.g.rpt.stats.return_value = {"depth": 0, "capacity": 1}
             adapter.g.rpt.push.side_effect = forward
-            adapter._submit(None, command)
+            with patch.object(adapter, "_authorized", return_value=True):
+                adapter._submit(None, command)
 
         self.assertEqual(reports, ["ORDER_ERR"])
         self.assert_pending(oid, "UNKNOWN")
@@ -2297,7 +2298,8 @@ class AdapterOrderTests(unittest.TestCase):
                 base = {"oid": self.OID, "kind": kind, "code": code, "qty": qty,
                         "price": 0.1234, "expires_at": 130, "action": "CLOSE"}
                 for side in ("BUY", "SELL"):
-                    adapter._submit(None, dict(base, side=side))
+                    with patch.object(adapter, "_authorized", return_value=True):
+                        adapter._submit(None, dict(base, side=side))
                 self.assertEqual([call.args[0] for call in submit.call_args_list], list(operation))
                 self.assertTrue(all(call.args[1] == 1101 and call.args[4:9] == (11, 0.1234, qty, "IDX_MOM_SHM", 2)
                                     for call in submit.call_args_list))
@@ -2892,6 +2894,17 @@ class ShmRingBadSlotTests(unittest.TestCase):
         self.addCleanup(ring.close)
         return ring
 
+    def test_permit_visible_across_protocols_and_revoked_at_restart(self):
+        for module in (qmt_adapter_stk, qmt_adapter_opt):
+            ring = self._ring(protocol=module)
+            engine_side = shm_protocol.ShmRing.__new__(shm_protocol.ShmRing)
+            engine_side._mm = ring._mm
+            self.assertEqual(ring.permit(), 0)
+            engine_side.set_permit(9876543210)
+            self.assertEqual(ring.permit(), 9876543210)
+            module._init_header(ring._mm, ring.slot_size, ring.capacity)
+            self.assertEqual(engine_side.permit(), 0)
+
     def test_publish_and_consume_never_pack_into_live_header(self):
         for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
             ring = self._ring(capacity=1, protocol=module)
@@ -3081,7 +3094,8 @@ class ShmRingBadSlotTests(unittest.TestCase):
                             raise RuntimeError("订单调用结果未确认")
 
                     with patch.object(adapter, "passorder", create=True, side_effect=passorder):
-                        adapter._submit(None, request)
+                        with patch.object(adapter, "_authorized", return_value=True):
+                            adapter._submit(None, request)
                     pong, result = ring.pop_all()
                     self.assertEqual(pong["t"], "PONG")
                     self.assertEqual(result["oid"], oid)
@@ -3186,7 +3200,7 @@ class ShmRingBadSlotTests(unittest.TestCase):
         for module in (shm_protocol, qmt_adapter_stk, qmt_adapter_opt):
             legacy_header = "<8sIIIIQQQQ"
             size = struct.calcsize(legacy_header) + 64 * 4
-            for version in (7, 8, 9):
+            for version in (7, 8, 9, 10):
                 with self.subTest(module=module.__name__, version=version), mmap.mmap(-1, size, tagname=tag) as mm:
                     struct.pack_into(legacy_header, mm, 0, module.MAGIC, version, 64, 4, 0, 0, 0, 0, 0)
                     with self.assertRaisesRegex(RuntimeError, "协议版本不匹配"):
@@ -4742,8 +4756,9 @@ class MarketTimeTests(unittest.TestCase):
                 adapter.trade_tick(context)
                 orders.assert_called_once_with(context)
                 queries.assert_called_once_with(context)
-                report.assert_called_once_with({"t": "READY", "profile": adapter.CFG["profile"],
-                                                "ver": shm_protocol.PROTO_VERSION})
+                report.assert_any_call({"t": "READY", "profile": adapter.CFG["profile"],
+                                        "ver": shm_protocol.PROTO_VERSION})
+                self.assertEqual(report.call_args.args[0]["t"], "ACCOUNT_STATUS")
 
 
 class AdapterStopTests(unittest.TestCase):

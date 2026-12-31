@@ -37,6 +37,7 @@ if HERE not in sys.path:
     sys.path.insert(0, HERE)
 
 from etf_mom import (
+    account_guard,
     console_view,
     exposure,
     market_store,
@@ -1708,7 +1709,8 @@ def _on_index_bar(row, *, review=False):
         if etf_ts != ts and ctx["features_ready"] and hhmm < CFG["flat_time"]:
             # 指数触线、冲突及尾盘不等待 ETF。其余决策只从同分钟实时回报恢复。
             g.bus.dispatch("bar.ctx", dict(ctx, index_only=True))
-            if g.last_decision != ts and g.tail_day != today and g.pos_synced:
+            if (g.last_decision != ts and g.tail_day != today
+                    and (g.pos_synced or g.account_guard and not g.account_guard.ready(now))):
                 g.pending_minute = ctx
                 _expire_minute(now, etf_ts)
         else:
@@ -2524,6 +2526,8 @@ def _signal(sig):
     if sig["signal_id"] in g.signal_seen:
         _audit("signal_dup", signal_id=sig["signal_id"], action=sig["action"])
         return
+    if g.account_guard:
+        g.account_guard.remember(sig)
     g.signal_seen[sig["signal_id"]] = sig["day"]
     if sig.get("ts") and sig.get("trigger") in ("line", "tp", "conflict", "optimize", "breakout"):
         g.last_decision = sig["ts"]
@@ -2568,6 +2572,9 @@ def on_signal(sig):
         exposure.start(_engine_module, sig)
         return
     if action in ("OPEN_LONG", "OPEN_SHORT"):
+        if g.account_guard and not g.account_guard.ready(now):
+            g.account_guard.defer(sig)
+            return
         if _directional_open_block() or g.day_trades >= CFG["max_trades_day"]:
             return
         ts = sig.get("ts", (g.ctx or {}).get("ts", ""))
@@ -2782,6 +2789,12 @@ def on_intent(it):
         _audit("intent_reject", action=action, side=side, leg=leg, contract=contract,
                qty=qty, signal_id=signal_id, reason="委托或持仓待确认")
         return
+    if g.account_guard and not g.account_guard.authorize(it, time.time()):
+        _audit("account_intent_blocked", signal_id=signal_id, leg=leg, side=side,
+               phase=g.account_guard.phase)
+        if not it.get("directional"):
+            g.account_guard._warn("减险所需账户、持仓或在途委托未核清")
+        return
     if _ownership_blocks(leg, side, contract):
         log("风控拒单，%s %s %s 涉及归属未确认的期权仓位" % (leg, side, contract))
         _audit("intent_reject", action=action, side=side, leg=leg, contract=contract,
@@ -2840,7 +2853,11 @@ def on_intent(it):
                    contract=contract, qty=qty, signal_id=signal_id,
                    reason="当日成交笔数达上限")
             return
-    if g.gw is None or not g.gw.alive():
+    # 保护期间上方已核实减险条件，此时只要求实际执行账户的通道在线。
+    gateway = g.gw
+    if g.account_guard and g.account_guard.phase == "联动保护":
+        gateway = g.gw.gws["stk" if leg == "ETF" else "opt"]
+    if gateway is None or not gateway.alive():
         log("风控拒单：QMT 适配器心跳超时")
         _audit("intent_reject", action=action, side=side, leg=leg, contract=contract,
                qty=qty, signal_id=signal_id, reason="QMT 适配器心跳超时")
@@ -2980,6 +2997,13 @@ def on_intent(it):
                contract=contract, qty=qty, px=limit_px, signal_id=signal_id,
                reason="交易回报出现缺口" if gap else "落盘后委托或报价已过期", persist_ms=persist_ms)
         return
+    if g.account_guard:
+        if not g.account_guard.authorize(it, send_time, oid):
+            _reject_unsent(order)
+            mark_state_dirty()
+            _audit("account_intent_blocked", oid=oid, reason="落盘后账户状态变化")
+            return
+        g.account_guard.stamp(msg, send_time)
     enqueue_started = time.monotonic()
     try:
         sent = g.gw.send(msg, timeout=0.05)
@@ -3279,7 +3303,8 @@ def _on_order_err(m, profile=None):
 def _order_error_reason(message, default="下单结果待确认"):
     # 只信任分类标记。旧适配器的原始异常文本可能包含账号。
     return {"funds": "可用资金不足", "position": "可用持仓不足",
-            "price": "委托价格异常"}.get(message.get("reason_code"), default)
+            "price": "委托价格异常", "account_guard": "账户未确认在线或授权已失效"}.get(
+                message.get("reason_code"), default)
 
 
 def _finish_order(order):
@@ -4050,7 +4075,7 @@ def _position_sync_committed():
 
 
 def _log_position_sync():
-    log("[接管] %s 两账户对账完成，dir=%+d ETF %d 份 认沽 %d 张 对冲 %d 张，持仓对账闸门已放行"
+    log("[接管] %s 持仓核对完成，dir=%+d ETF %d 份 认沽 %d 张 对冲 %d 张"
         % (settings()["etf_code"], g.pos["dir"], g.pos["etf_qty"], g.pos["qty"], g.pos["hedge_qty"]))
 
 
@@ -4248,6 +4273,8 @@ def _request_resync(reason):
 
 def _on_account(profile, m):
     """按账户保存资金回报，在当天权益首次齐全时锁定基准。"""
+    if g.account_guard and not g.account_guard.online(profile, time.time()):
+        return
     try:
         balance = float(m["balance"])
         available = float(m["available"])
@@ -4300,7 +4327,20 @@ def on_account_opt(m):
     _on_account("opt", m)
 
 
+def _guard_snapshot(kind, profile, m):
+    guard = g.account_guard
+    if not guard:
+        return False
+    if guard.receive(kind, profile, m):
+        return True
+    if not guard.online(profile, time.time()):
+        return True
+    return not guard.checking(time.time()) and bool(m.get("request_id"))
+
+
 def on_position_stk(m):
+    if _guard_snapshot("POSITION", "stk", m):
+        return
     if g.monitor and g.monitor.receive("POSITION", "stk", m):
         return
     if _collect_missing_snapshot("positions", "stk", m):
@@ -4319,6 +4359,8 @@ def on_position_stk(m):
 
 
 def on_position_opt(m):
+    if _guard_snapshot("POSITION", "opt", m):
+        return
     if g.monitor and g.monitor.receive("POSITION", "opt", m):
         return
     if _collect_missing_snapshot("positions", "opt", m):
@@ -4352,7 +4394,15 @@ def _position_snapshot(profile, message):
             return None
     elif reply_id:
         return None
-    return _assemble_snapshot(g.position_parts, profile, message)
+    batch = _assemble_snapshot(g.position_parts, profile, message)
+    if g.account_guard and batch:
+        if not _valid_position_items(batch.get("items")):
+            g.account_guard.positions.pop(profile, None)
+            return None
+        g.account_guard.positions[profile] = time.time(), batch["items"]
+        if not reply_id and not g.pos_synced:
+            return None
+    return batch
 
 
 def _assemble_snapshot(parts, profile, message):
@@ -4380,6 +4430,8 @@ def _assemble_snapshot(parts, profile, message):
 
 
 def _start_position_sync(recovery=False):
+    # 实盘重同步只接受与本地成交一致的持仓，不能让空查询改写本地账本。
+    recovery = recovery or g.account_guard is not None
     g.pos_synced = False
     g.synced = dict.fromkeys(CFG["profiles"], False)
     if g.recovery_positions != recovery:
@@ -4391,6 +4443,8 @@ def _start_position_sync(recovery=False):
 
 
 def _poll_position_sync(now):
+    if g.account_guard and not g.account_guard.checking(now):
+        return
     request = g.position_request
     if not request or not g.gw or g.restarting_orders:
         return
@@ -4472,7 +4526,7 @@ def _collect_position(profile, message):
                 return True
             g.ipc_recovery = None
             _position_sync_committed()
-            log("[链路] 交易回报重放及持仓对账完成，解除拥塞暂停")
+            log("[链路] 交易回报重放及持仓核对完成")
         else:
             g.ipc_recovery = ipc
             g.pos_synced = False
@@ -4525,6 +4579,13 @@ def _check_drift_stk_book():
 
 
 def on_ready(profile, m):
+    if g.account_guard:
+        guard = g.account_guard
+        guard.states[profile] = "unknown"
+        guard.samples.pop(profile, None)
+        if guard.phase != "等待账户":
+            guard.restrict(profile, "适配器重启")
+        return
     log("%s 交易适配器就绪" % profile)
     count = g.ready_n.get(profile, 0) + 1
     g.ready_n[profile] = count
@@ -4558,6 +4619,8 @@ def _start_open_order_scan():
 
 
 def _poll_open_order_scan(now):
+    if g.account_guard and not g.account_guard.checking(now):
+        return
     request = g.open_order_request
     if request is None:
         return
@@ -4600,6 +4663,8 @@ def _remember_untracked_order(profile, row, *, ambiguous=False):
 
 
 def on_open_orders(message, profile):
+    if _guard_snapshot("OPEN_ORDERS", profile, message):
+        return
     if g.monitor and g.monitor.receive("OPEN_ORDERS", profile, message):
         return
     if _collect_missing_snapshot("open", profile, message):
@@ -4699,6 +4764,9 @@ def _missing_order_candidates(now):
 
 
 def _poll_missing_order_recovery(now):
+    if g.account_guard and not g.account_guard.checking(now):
+        _reset_missing_order_round()
+        return
     if ((not g.restarting_orders and not g.live_missing)
             or g.open_order_request is not None or g.state_failed
             or not g.gw.alive()):
@@ -4823,6 +4891,9 @@ def _missing_positions_match_book(positions, oids):
 
 
 def _finish_missing_order_round(request):
+    if g.account_guard and not g.account_guard.checking(time.time()):
+        _reset_missing_order_round()
+        return
     if (request["lookups"] != request["oids"]
             or any(profile not in request[kind] for profile in CFG["profiles"]
                    for kind in ("open", "positions"))):
@@ -4905,7 +4976,7 @@ def _new_ipc_recovery(profiles, orders):
             "attempts": {}, "verified": set(), "scanned": False}
 
 
-def _start_ipc_recovery(profiles):
+def _start_ipc_recovery(profiles, *, account_sync=False):
     previous = g.ipc_recovery
     profiles = profiles | previous["profiles"] if previous else profiles
     orders = set(previous["orders"]) if previous else set()
@@ -4921,6 +4992,8 @@ def _start_ipc_recovery(profiles):
     g.position_request = None
     _start_open_order_scan()
     save_state(force=True)
+    if account_sync:
+        return
     _alert("CRITICAL", "ipc_recovery", "交易回报出现缺口，暂停策略新报单并重放委托成交",
            profiles=sorted(profiles), orders=len(orders))
 
@@ -4971,6 +5044,8 @@ def on_order_replay_done(message, profile):
 
 
 def _poll_ipc_recovery(now):
+    if g.account_guard and not g.account_guard.checking(now):
+        return
     ipc = g.ipc_recovery
     if not ipc["profiles"] <= set(CFG["profiles"]):
         return
@@ -5142,6 +5217,17 @@ def _retry_canceled_order(now):
     for oid, o in list(local_orders().items()):
         if not _can_retry(o):
             continue
+        if g.account_guard and o["trigger"] == "breakout":
+            if not g.account_guard.ready(now):
+                continue
+            if o.get("account_recheck"):
+                levels = g.account_guard.thresholds.get(o.get("signal_id"))
+                reason = exposure.recheck(_engine_module, levels, 1 if o["leg"] == "ETF" else -1, now)
+                if reason:
+                    o["retry_used"] = True
+                    _audit("account_signal_rejected", oid=oid, reason=reason)
+                    mark_state_dirty()
+                    continue
         wall = datetime.datetime.fromtimestamp(now, MARKET_TZ)
         original = datetime.datetime.fromtimestamp(o["signal_wall"], MARKET_TZ)
         ctx = g.ctx or {}
@@ -5418,6 +5504,8 @@ def _heartbeat(now):
         risk.append("TqSdk 行情离线")
     if any(each_book(_has_uncertain_order)):
         risk.append("未确认订单")
+    if g.account_guard and not g.account_guard.ready(now):
+        risk.append("账户" + g.account_guard.phase)
     if g.ipc_recovery:
         state = g.ipc_recovery
         phase = ("持仓对账" if state["stage"] == "positions"
@@ -5437,6 +5525,8 @@ def _heartbeat(now):
                    if o.get("status") not in ORDER_TERMINAL)
     start = getattr(g, "start_ts", 0.0)
     details = []
+    if g.account_guard:
+        details.append(("交易", g.account_guard.describe(now)))
     if occupancy:
         # 按行情、股票、期权分组，避免七条通道挤在同一行。
         groups = {}
@@ -5477,6 +5567,8 @@ def _heartbeat(now):
 def _advance_book(now):
     _expire_minute(now)
     exposure.tail(_engine_module, now)
+    if g.account_guard:
+        g.account_guard.resume(now)
     if not _review_blocked():
         _retry_canceled_order(now)
         _poll_pending_open(now)
@@ -5485,6 +5577,8 @@ def _advance_book(now):
 
 
 def on_tick(_):
+    if g.account_guard:
+        g.account_guard.poll(time.time())
     _check_rpt_gaps()
     each_book(_refresh_unrealized)
     save_state()
@@ -5700,6 +5794,7 @@ def _fresh_state():
         "recovery_order_ids": set(),
         "ipc_recovery": None,
         "rpt_counters": {},
+        "account_guard": None,
         "ipc_drop_samples": {},
         "link_samples": {},
         "link_active": {},
@@ -5813,7 +5908,9 @@ def bootstrap(*, sqlite_market=False):
         g.bus.on(pre + "rpt.cancel_result", lambda m, p=prof: on_cancel_result(m, p))
         g.bus.on(pre + "rpt.order_query_err", lambda m, p=prof: on_order_query_err(m, p))
         g.bus.on(pre + "rpt.open_orders", lambda m, p=prof: on_open_orders(m, p))
-        g.bus.on(pre + "rpt.eod_trades", lambda m, p=prof: g.monitor and g.monitor.receive("EOD_TRADES", p, m))
+        g.bus.on(pre + "rpt.account_status", lambda m, p=prof: g.account_guard and g.account_guard.status(p, m))
+        g.bus.on(pre + "rpt.eod_trades", lambda m, p=prof: not _guard_snapshot("EOD_TRADES", p, m)
+                 and g.monitor and g.monitor.receive("EOD_TRADES", p, m))
         g.bus.on(pre + "rpt.order_lookup", lambda m, p=prof: on_order_lookup(m, p))
         if prof == "stk":
             g.bus.on(pre + "rpt.account", on_account_stk)
@@ -6047,12 +6144,13 @@ def _run_engine():
         gws[prof] = gw
         log("%s 账户通道已连接" % prof)
     g.gw = Router(gws)
+    from etf_mom.shm_protocol import TAG_SECRET
+    g.account_guard = account_guard.AccountGuard(_engine_module, read_config()["qmt"], TAG_SECRET)
 
     g.market_required = True
     g.market_process = MarketProcess(g.gw)
     g.market_process.poll(time.time())
     g.gw.send({"t": "QUERY", "what": "ACCOUNT"})
-    _start_open_order_scan()
     threading.Thread(target=_timer, args=(g.bus,), daemon=True).start()
 
     log("引擎启动 | 标的=%s 账户=%s m=%.2f 时点=%s"
@@ -6074,6 +6172,7 @@ def _run_engine():
             % (g.realized, len(g.trades),
                g.attr["LONG"]["n"], g.attr["LONG"]["pnl"],
                g.attr["SHORT"]["n"], g.attr["SHORT"]["pnl"]))
+        g.account_guard.close()
         flush_deadline = time.monotonic() + 5.0
         if g.market_writer:
             g.market_writer.stop()

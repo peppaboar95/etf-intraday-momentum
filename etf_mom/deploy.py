@@ -17,13 +17,13 @@ FILES = (
     "engine.py", "market_adapter.py", "generate_adapters.py",
     "requirements.in", "requirements.txt", "etf_mom/qmt_adapter.py.tmpl",
     *(f"etf_mom/{name}.py" for name in (
-        "__init__", "alerts", "console_view", "deploy", "exposure", "market_store",
+        "__init__", "account_guard", "alerts", "console_view", "deploy", "exposure", "market_store",
         "operations", "order_pricing", "portfolio", "project_config", "recovery",
         "shm_protocol", "trading_fees",
     )),
     "tests/__init__.py",
     *(f"tests/test_{name}.py" for name in (
-        "console_view", "deploy", "engine", "exposure", "fast_market", "operations",
+        "account_guard", "console_view", "deploy", "engine", "exposure", "fast_market", "operations",
         "order_pricing", "portfolio", "safety", "trade_amounts",
     )),
 )

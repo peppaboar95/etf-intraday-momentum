@@ -131,6 +131,9 @@ def decide(e, ctx):
         tail(e, now)
         advance(e, now)
         return
+    guard = g.account_guard
+    if guard:
+        guard.capture(ctx, now)
     if not g.pos_synced or not ctx.get("features_ready", True):
         return
     if g.last_decision == ctx["ts"]:
@@ -149,7 +152,8 @@ def decide(e, ctx):
             active = next((1 if o["leg"] == "ETF" else -1 for o in e.local_orders().values()
                            if o["leg"] in ("ETF", "OPT") and o["side"] == "BUY"
                            and (o["status"] not in e.ORDER_TERMINAL or e._can_retry(o))), 0)
-    decision = hhmm in cfg["decision_times"] and not ctx.get("exit_only")
+    decision = (hhmm in cfg["decision_times"] and not ctx.get("exit_only")
+                and (not guard or guard.ready(now)))
     up = decision and close > ctx["upper"]
     down = decision and cfg["allow_short"] and close < ctx["lower"] * (1 - cfg["short_buffer_rate"])
     if up and down:
@@ -216,6 +220,9 @@ def start(e, sig):
                        signal_id=sig.get("signal_id"), wall=sig.get("signal_wall", now),
                        row=sig.get("row"), counted=False, attempts={}, wait="",
                        pair_ts=sig.get("pair_ts", ""))
+    if g.account_guard and abs(goal) == 1 and trigger in ("breakout", "line"):
+        g.rebalance["levels"] = sig.get("levels") or g.account_guard.thresholds.get(sig.get("signal_id"))
+        g.rebalance["recheck"] = bool(sig.get("recheck") or not g.account_guard.ready(now))
     e.mark_state_dirty()
     e._audit("target_start", **view(e, now), trigger=trigger, signal_id=sig.get("signal_id"))
     for oid, order in list(e.local_orders().items()):
@@ -264,6 +271,24 @@ def _finish(e, plan, now, aborted=""):
         e._alert("WARNING", "target_residual", "最小交易单位限制，仍有敞口偏差", **v)
 
 
+def recheck(e, levels, direction, now):
+    ctx = e.g.ctx or {}
+    wall = datetime.datetime.fromtimestamp(now, e.MARKET_TZ)
+    if not levels or not levels.get("ts"):
+        return "原决策突破线缺失"
+    stamp = ctx.get("ts", "")
+    if (not ctx.get("features_ready") or not e._minute_pair_ready() or stamp < levels["ts"]
+            or not e._fresh_bar(stamp, wall)):
+        return "恢复行情未对齐或已过期"
+    close = ctx.get("close", 0)
+    limit = levels.get("upper" if direction > 0 else "short")
+    if not limit or not 0 < close < float("inf") or not 0 < limit < float("inf"):
+        return "突破数据无效"
+    if (close - limit) * direction <= 0:
+        return "原决策分钟突破已失效"
+    return ""
+
+
 def _open_block(e, plan, now):
     cfg, g = e.settings(), e.g
     wall = datetime.datetime.fromtimestamp(now, e.MARKET_TZ)
@@ -278,6 +303,10 @@ def _open_block(e, plan, now):
         return "禁止做空"
     if g.market_required and e._hist_download_needed():
         return "历史行情不完整"
+    if plan.get("recheck"):
+        reason = recheck(e, plan.get("levels"), plan["target"], now)
+        if reason:
+            return reason
     return e._directional_open_block()
 
 
@@ -458,7 +487,8 @@ def advance(e, now):
             if order["status"] not in ("SENT", "ACK", "PARTIAL") or order.get("recovering"):
                 continue
             if (order.get("rebalance_id") != plan["id"] or
-                    (order.get("directional") and _open_block(e, plan, now))):
+                    (order.get("directional") and (g.account_guard and not g.account_guard.ready(now)
+                                                   or _open_block(e, plan, now)))):
                 e._request_cancel(oid, order)
         return
     # 前一轮的成交与撤单已核对，才能为新目标建立解保护额度。
@@ -468,6 +498,12 @@ def advance(e, now):
         if p[qty] and e._ownership_blocks(leg, "SELL", p[code]):
             return _wait(e, plan, "等待确认期权归属 " + p[code])
     stage = plan["stage"]
+    if (stage and plan["trigger"] in ("breakout", "line") and g.account_guard
+            and not g.account_guard.ready(now)):
+        plan["recheck"] = True
+        if now - plan["wall"] >= cfg["open_retry_sec"]:
+            return _finish(e, plan, now, "方向信号已过期")
+        return _wait(e, plan, "等待双账户在线及对账通过")
     if stage and not e._minute_pair_ready():
         if plan["trigger"] in ("breakout", "line") and now - plan["wall"] >= cfg["open_retry_sec"]:
             return _finish(e, plan, now, "方向信号已过期")
@@ -561,6 +597,13 @@ def advance(e, now):
         hunit = abs(e._quoted_delta(hrow["code"], now)) * e._quote_multiplier(hrow["code"])
     g.pending_hedge = None
     hedge = e._put_lots(protect, hunit, 1) if protect else 0
+    if (hunit and hedge > p["hedge_qty"] and g.account_guard and not g.account_guard.ready(now)
+            and plan["trigger"] in ("line", "tail") and not stage):
+        # 单侧掉线时不向上取整穿过净零敞口。
+        safe = int(max(0, frozen - p["qty"] * ounit) / hunit)
+        if safe < hedge:
+            g.account_guard._warn("整张保护将超过已确认现货缺口，限制保护数量")
+            hedge = max(p["hedge_qty"], safe)
     excess = p["hedge_qty"] - hedge
     if excess > 0 and stage < 0:
         reuse = min(excess, e._put_lots(held - shares - hedge*hunit - p["qty"]*ounit, hunit, 1))
@@ -606,6 +649,9 @@ def _complete_stage(e, plan, now):
         v = view(e, now)
         if v["actual"] is None or abs(v["actual"]) > e.settings()["exposure_tolerance"]:
             return _finish(e, plan, now, "归零偏差超出容差，放弃反转")
+        if e.g.account_guard and not e.g.account_guard.ready(now):
+            plan["recheck"] = True
+            return _wait(e, plan, "等待双账户恢复后复核反转")
         block = _open_block(e, plan, now)
         if block:
             return _finish(e, plan, now, block)
